@@ -68,6 +68,22 @@ Mỗi ảnh mất 3–8 giây. (Cổng 6000 trên P2S không phải luồng JPEG
 2. Web app → **Nhật ký → Firmware ESP32** → tải lên `firmware/.pio/build/p2s_bridge/firmware.bin` → **Cập nhật ESP32**.
 3. Nếu bản mới không kết nối được server trong 5 phút, ESP32 tự quay về bản cũ (rollback).
 
+## Tự gạt sản phẩm khi in xong (harvest) — dùng cho hàng đợi in
+
+Khi bật, server chèn vào cuối G-code của mỗi file trong hàng đợi (ngay trước `M18`) một đoạn:
+bật quạt và chờ bàn PEI nguội → nâng đầu phun cao hơn vật 10mm → với từng làn: đi tới **phía sau**
+vật, hạ đầu phun xuống (mặc định 2mm), gạt thẳng ra mép trước (Y=-5) rồi nâng lên. In xong, máy
+chụp ảnh gửi Telegram, đếm ngược (mặc định 90 giây, có nút "Dừng hàng đợi") rồi tự in file kế tiếp.
+
+Vì sao phải chèn vào file: G-code kết thúc của P2S tắt động cơ (`M18`); sau đó muốn di chuyển phải
+về gốc, mà `G28` dò trục Z ở giữa bàn — đâm thẳng vào vật in.
+
+Điều kiện an toàn (server tự kiểm tra, file không đạt sẽ chờ dọn bàn bằng tay):
+- File slice cho P2S, có bed leveling (để biết vị trí vật), vật cao ≤ 60mm, nằm trước Y=200.
+- Phải tick đủ checklist (tháo/mở cửa trước, tắt phát hiện cửa mở, có thùng hứng phía trước)
+  và **chạy thử trên không** khi bàn trống, quan sát đường đi đúng, rồi mới bật được.
+- Tính năng tắt mặc định. In lỗi (FAILED) thì hàng đợi tự dừng, không gạt.
+
 ## Ghi chú kỹ thuật
 
 - FTPS của máy in (vsftpd, cổng 990) **bắt buộc TLS session reuse** cho kênh dữ liệu → `ftps.c` dùng mbedTLS trực tiếp.

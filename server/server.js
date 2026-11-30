@@ -13,6 +13,7 @@ const { Telegram } = require('./lib/telegram');
 const { Notifier } = require('./lib/notifier');
 const { Hms } = require('./lib/hms');
 const { History } = require('./lib/history');
+const harvest = require('./lib/harvest');
 
 // ---------------------------------------------------------------- config
 const PORT = +process.env.PORT || 8460;
@@ -50,6 +51,7 @@ const settings = Object.assign(
     filamentPrice: 350000, autoLightOffMin: 0, amsHumidityAlert: 40 },
   fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {}
 );
+settings.harvest = Object.assign({}, harvest.DEFAULTS, settings.harvest || {});
 const saveSettings = () => fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
 
 // ---------------------------------------------------------------- state
@@ -220,6 +222,16 @@ function queueTick(p) {
     if (['RUNNING', 'PREPARE'].includes(p.state) || now() - queueStarting > 10 * 60e3) queueStarting = null;
     return;
   }
+  if (q.autoAt) {
+    if (now() < q.autoAt) return;
+    q.autoAt = 0;
+    try { queueGo(); } catch (err) {
+      q.paused = true; saveQueue();
+      log('Hàng đợi: không tự in tiếp được: ' + err.message, 'warn');
+      tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\n${escHtml(err.message)}`).catch(() => {});
+    }
+    return;
+  }
   if (!IDLE_STATES.includes(p.state) || uploadBusy() || q.waitingClear) return;
   q.waitingClear = true;
   saveQueue();
@@ -229,6 +241,33 @@ function queueTick(p) {
     `Còn ${q.items.length} file trong hàng đợi.\nHãy dọn bàn in rồi bấm nút bên dưới.`,
     [[{ text: '✅ Đã dọn bàn — in tiếp', callback_data: 'queue_go' }], [{ text: '⏸ Tạm dừng hàng đợi', callback_data: 'queue_pause' }]]).catch(() => {});
 }
+const harvestActive = () => { const h = settings.harvest; return !!(h.enabled && h.ack && h.dryRunOk); };
+setInterval(() => queueTick(state.status), 5000).unref();
+
+// called when a print closes in the history
+function queueOnPrintEnd(rec) {
+  const q = state.queue;
+  const cur = q.current;
+  q.current = null;
+  if (!cur) return saveQueue();
+  if (rec.result !== 'ok') {
+    q.paused = true;
+    saveQueue();
+    if (q.items.length) tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\nLệnh in "${escHtml(cur.name)}" không hoàn tất. Kiểm tra máy in rồi bật lại hàng đợi.`).catch(() => {});
+    return;
+  }
+  if (cur.harvest && q.items.length && !q.paused) {
+    const sec = Math.max(30, +settings.harvest.autoContinueSec || 90);
+    q.autoAt = now() + sec * 1000;
+    q.waitingClear = false;
+    saveQueue();
+    log(`Hàng đợi: đã gạt sản phẩm, tự in "${q.items[0].name}" sau ${sec} giây`);
+    takeSnapshot(5000).then(() => tg.sendPhoto(`🧹 <b>Đã gạt sản phẩm</b>\nFile kế tiếp <b>${escHtml(q.items[0].name)}</b> sẽ tự bắt đầu sau ${sec} giây.\nNếu bàn chưa sạch, bấm "Dừng hàng đợi".`, SNAP_FILE))
+      .catch(() => {})
+      .finally(() => tg.sendButtons(`⏳ In tiếp sau ${sec} giây`, [[{ text: '⛔ Dừng hàng đợi', callback_data: 'queue_pause' }, { text: '▶ In ngay', callback_data: 'queue_now' }]]).catch(() => {}));
+  } else saveQueue();
+}
+
 function queueGo() {
   const q = state.queue;
   if (!q.items.length) throw new Error('Hàng đợi trống');
@@ -238,11 +277,24 @@ function queueGo() {
   const e = q.items[0];
   const meta = fileMeta(e.fileId);
   if (!meta) { q.items.shift(); saveQueue(); throw new Error('File không còn trên server, đã bỏ khỏi hàng đợi'); }
-  const job = startCopy(meta, { print: true, plate: e.plate, options: e.options });
+  let filePath = null, size = 0, harvested = false;
+  if (harvestActive() && e.harvest && e.harvest.ok) {
+    const dst = path.join(FILES_DIR, `${meta.id}_h${e.plate}.3mf`);
+    try {
+      const r = harvest.inject3mf(path.join(FILES_DIR, meta.id + '.3mf'), dst, e.plate, settings.harvest);
+      filePath = dst; size = r.size; harvested = true;
+      log(`Hàng đợi: đã chèn quy trình gạt sản phẩm (${r.lanes} lượt) vào "${e.name}"`);
+    } catch (err) {
+      log(`Hàng đợi: không chèn được quy trình gạt (${err.message}), file này cần dọn bàn bằng tay`, 'warn');
+    }
+  }
+  const job = startCopy(meta, { print: true, plate: e.plate, options: e.options, filePath, size });
   job.queueEntry = e;
   q.items.shift();
   q.waitingClear = false;
   q.paused = false;
+  q.autoAt = 0;
+  q.current = { name: e.name, harvest: harvested, at: now() };
   queueStarting = now();
   saveQueue();
   log(`Hàng đợi: bắt đầu "${e.name}"`);
@@ -251,7 +303,8 @@ function queueGo() {
 function escHtml(s) { return String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
 tg.onCallback = async (data) => {
   if (data === 'queue_go') { const j = queueGo(); return `Đang chép & in: ${j.printerName}`; }
-  if (data === 'queue_pause') { state.queue.paused = true; state.queue.waitingClear = false; saveQueue(); return 'Đã tạm dừng hàng đợi'; }
+  if (data === 'queue_pause') { state.queue.paused = true; state.queue.waitingClear = false; state.queue.autoAt = 0; saveQueue(); return 'Đã tạm dừng hàng đợi'; }
+  if (data === 'queue_now') { if (!state.queue.autoAt) return 'Không có lệnh nào đang chờ'; state.queue.autoAt = now(); queueTick(state.status); return 'Bắt đầu in tiếp'; }
   return '';
 };
 
@@ -294,6 +347,7 @@ function onStatusExtras(p) {
   const closed = history.onStatus(p);
   if (closed) {
     broadcast({ t: 'history_changed' });
+    queueOnPrintEnd(closed);
     if (closed.result === 'ok' && +settings.autoLightOffMin > 0)
       setTimeout(() => sendMqtt(COMMANDS.light({ on: false })).then(() => log('Tự tắt đèn sau khi in xong')).catch(() => {}), settings.autoLightOffMin * 60e3);
   }
@@ -414,15 +468,16 @@ function removeFile(id) {
 }
 
 // Copy a stored .3mf into the printer (optionally print right after). Returns the job.
-function startCopy(meta, { print, plate, options, printerName } = {}) {
+function startCopy(meta, { print, plate, options, printerName, filePath, size } = {}) {
   if (!state.device.online) throw new Error('ESP32 đang offline');
   if (uploadBusy()) throw new Error('Đang có file khác được chép, hãy đợi');
   const name = safeName(printerName || meta.name);
+  const sz = size || meta.size;
   const job = newJob('upload', (print ? 'Chép & in: ' : 'Chép: ') + name, {
-    fileId: meta.id, printerName: name, size: meta.size, progress: { done: 0, size: meta.size },
+    fileId: meta.id, filePath: filePath || null, printerName: name, size: sz, progress: { done: 0, size: sz },
     print: print ? { plate: +plate || 1, ...(options || {}) } : null,
   });
-  if (!deviceSend({ t: 'put', id: job.id, name: '/' + name, size: meta.size })) updateJob(job, { status: 'error', err: 'ESP32 offline' });
+  if (!deviceSend({ t: 'put', id: job.id, name: '/' + name, size: sz })) updateJob(job, { status: 'error', err: 'ESP32 offline' });
   else updateJob(job, { status: 'running', phase: 'Đang mở kết nối FTPS' });
   return job;
 }
@@ -841,6 +896,11 @@ async function api(req, res, u, p) {
     const meta = fileMeta(b.fileId);
     if (!meta) throw new Error('Không tìm thấy file');
     const e = { id: uid(), fileId: meta.id, name: safeName(meta.name), plate: +b.plate || 1, options: b.options || {}, addedAt: now() };
+    try {
+      const info = harvest.analyze3mf(path.join(FILES_DIR, meta.id + '.3mf'), e.plate);
+      const why = harvest.checkHarvestable(info, settings.harvest);
+      e.harvest = { ok: !why, reason: why, maxZ: info.maxZ, bbox: info.bbox };
+    } catch (err) { e.harvest = { ok: false, reason: err.message }; }
     state.queue.items.push(e);
     saveQueue();
     log(`Thêm vào hàng đợi: ${e.name} (plate ${e.plate})`);
@@ -880,6 +940,55 @@ async function api(req, res, u, p) {
     shares = shares.filter((s) => s.token !== mm[1]);
     saveShares();
     return send(res, 200, shares);
+  }
+  // --- automatic part removal (harvest)
+  if (p === '/api/harvest' && m === 'GET') return send(res, 200, { cfg: settings.harvest, active: harvestActive() });
+  if (p === '/api/harvest' && m === 'POST') {
+    const b = await readJson(req);
+    const h = settings.harvest;
+    const num = (k, lo, hi) => { if (b[k] !== undefined) { const v = +b[k]; if (!(v >= lo && v <= hi)) throw new Error(`${k} phải trong khoảng ${lo}..${hi}`); h[k] = v; } };
+    num('pushZ', 0.8, 10); num('spacing', 8, 60); num('pushSpeed', 300, 6000); num('coolMin', 0, 60);
+    num('maxHeight', 5, 150); num('maxBackY', 100, 230); num('autoContinueSec', 30, 1800);
+    if (b.ack !== undefined) h.ack = !!b.ack;
+    if (b.enabled !== undefined) {
+      if (b.enabled && (!h.ack || !h.dryRunOk)) throw new Error('Cần xác nhận checklist và chạy thử thành công trước khi bật');
+      h.enabled = !!b.enabled;
+    }
+    // geometry changed -> re-check queued files
+    for (const e of state.queue.items) if (e.harvest && e.harvest.maxZ != null && e.harvest.bbox)
+      { const why = harvest.checkHarvestable({ model: 'P2S', maxZ: e.harvest.maxZ, bbox: e.harvest.bbox, m18: 1 }, h); e.harvest.ok = !why; e.harvest.reason = why; }
+    saveSettings(); saveQueue();
+    broadcast({ t: 'settings', settings });
+    return send(res, 200, { cfg: h, active: harvestActive() });
+  }
+  if (p === '/api/harvest/dryrun' && m === 'POST') {
+    const b = await readJson(req);
+    if (b.confirm !== true) throw new Error('Cần xác nhận bàn in đang trống');
+    if (busyPrinting()) throw new Error('Máy in đang in');
+    let info = { model: 'P2S', maxZ: 20, bbox: { x0: 60, y0: 40, x1: 196, y1: 170 }, m18: 1 };
+    const qe = state.queue.items.find((x) => x.harvest && x.harvest.bbox);
+    if (qe) info = { model: 'P2S', maxZ: qe.harvest.maxZ, bbox: qe.harvest.bbox, m18: 1 };
+    const g = harvest.buildHarvest(info, settings.harvest, { dry: true, home: true });
+    // split into small gcode_line commands (MQTT buffer on the ESP32 is 2 KB)
+    const lines = g.split('\n').filter((l) => l && !l.startsWith(';'));
+    const chunks = [];
+    let cur = '';
+    for (const l of lines) { if (cur.length + l.length > 900) { chunks.push(cur); cur = ''; } cur += l + '\n'; }
+    if (cur) chunks.push(cur);
+    for (const c of chunks) await sendMqtt({ print: { sequence_id: seq(), command: 'gcode_line', param: c } });
+    log(`Chạy thử quy trình gạt (trên không): ${lines.length} lệnh G-code, ${chunks.length} gói`);
+    return send(res, 200, { ok: true, lines: lines.length, gcode: g });
+  }
+  if (p === '/api/harvest/dryrun-ok' && m === 'POST') {
+    settings.harvest.dryRunOk = true;
+    saveSettings();
+    log('Đã xác nhận chạy thử quy trình gạt đúng');
+    return send(res, 200, { cfg: settings.harvest, active: harvestActive() });
+  }
+  if (p === '/api/harvest/preview' && m === 'GET') {
+    const qe = state.queue.items.find((x) => x.id === u.searchParams.get('id'));
+    if (!qe || !qe.harvest || !qe.harvest.bbox) throw new Error('Không có dữ liệu cho file này');
+    return send(res, 200, { gcode: harvest.buildHarvest({ model: 'P2S', maxZ: qe.harvest.maxZ, bbox: qe.harvest.bbox, m18: 1 }, settings.harvest) });
   }
   if (p === '/api/hms' && m === 'GET') return send(res, 200, hms.describeStatus(state.status));
   if (p === '/api/telegram' && m === 'GET') return send(res, 200, tg.publicCfg());

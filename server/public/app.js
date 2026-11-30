@@ -40,6 +40,7 @@ async function start() {
   connectWs();
   api('/api/telegram').then(renderTg).catch(() => {});
   api('/api/firmware').then(renderFw).catch(() => {});
+  api('/api/harvest').then(renderHarvest).catch(() => {});
 }
 
 function connectWs() {
@@ -425,12 +426,59 @@ function renderQueue() {
   $('#queueList').innerHTML = q.items.length ? q.items.map((x, i) => {
     const f = S.files.find((y) => y.id === x.fileId);
     return `<div class="it">${f && f.thumbs.length ? `<img src="/api/files/${f.id}/thumb/${f.thumbs.includes(x.plate) ? x.plate : f.thumbs[0]}">` : '<img>'}
-      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? ' · ' + mb(f.size) : ' · ⚠ file đã bị xoá'}</small></div>
+      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? ' · ' + mb(f.size) : ' · ⚠ file đã bị xoá'}${x.harvest ? (x.harvest.ok ? ' · 🧹 tự gạt được' : ' · ✋ dọn tay: ' + esc(x.harvest.reason)) : ''}</small></div>
       ${i ? `<button class="btn small" data-qup="${x.id}">↑</button>` : ''}<button class="btn small" data-qdel="${x.id}">✕</button></div>`;
   }).join('') : '<p class="muted small">Hàng đợi trống. Thêm file bằng nút "＋ Hàng đợi" khi mở file để in.</p>';
   $('#queueList').querySelectorAll('[data-qdel]').forEach((b) => (b.onclick = act(async () => { S.queue = await api('/api/queue/' + b.dataset.qdel, { method: 'DELETE' }); renderQueue(); })));
   $('#queueList').querySelectorAll('[data-qup]').forEach((b) => (b.onclick = act(async () => { S.queue = await api(`/api/queue/${b.dataset.qup}/up`, { method: 'POST' }); renderQueue(); })));
 }
+// auto-continue countdown after a harvested print
+setInterval(() => {
+  const q = S.queue || {};
+  const box = $('#qAuto');
+  if (q.autoAt && q.autoAt > Date.now() && !q.paused) {
+    box.classList.remove('hidden');
+    box.innerHTML = `🧹 Đã gạt sản phẩm. File kế tiếp tự in sau <b>${Math.ceil((q.autoAt - Date.now()) / 1000)}</b> giây. <button class="btn small" id="qStop">⛔ Dừng</button>`;
+    $('#qStop').onclick = act(async () => { S.queue = await api('/api/queue/pause', { method: 'POST', body: { paused: true } }); renderQueue(); });
+  } else box.classList.add('hidden');
+}, 1000);
+
+// ---- harvest settings
+function renderHarvest(r) {
+  if (r) S.hv = r;
+  const h = (S.hv || {}).cfg;
+  if (!h) return;
+  const set = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
+  set('#hvCool', h.coolMin); set('#hvZ', h.pushZ); set('#hvSp', h.spacing); set('#hvH', h.maxHeight); set('#hvY', h.maxBackY); set('#hvSec', h.autoContinueSec);
+  document.querySelectorAll('.hvck').forEach((c) => (c.checked = c.checked || h.ack));
+  $('#hvOn').checked = !!h.enabled;
+  $('#hvOn').disabled = !(h.ack && h.dryRunOk);
+  $('#hvState').textContent = S.hv.active ? '— đang BẬT' : h.dryRunOk ? '— tắt (đã chạy thử)' : '— tắt (chưa chạy thử)';
+  $('#hvState').style.color = S.hv.active ? '#22c55e' : '';
+}
+const hvPost = (body) => api('/api/harvest', { method: 'POST', body }).then(renderHarvest);
+for (const [id, k] of [['#hvCool', 'coolMin'], ['#hvZ', 'pushZ'], ['#hvSp', 'spacing'], ['#hvH', 'maxHeight'], ['#hvY', 'maxBackY'], ['#hvSec', 'autoContinueSec']])
+  $(id).onchange = act(async () => { await hvPost({ [k]: +$(id).value }); toast('Đã lưu'); });
+document.querySelectorAll('.hvck').forEach((c) => (c.onchange = act(async () => {
+  const all = [...document.querySelectorAll('.hvck')].every((x) => x.checked);
+  await hvPost({ ack: all, ...(all ? {} : { enabled: false }) });
+})));
+$('#hvDry').onclick = act(async () => {
+  if (!confirm('CHẠY THỬ quy trình gạt trên không?\n\n• Bàn in phải TRỐNG (máy sẽ về gốc G28)\n• Máy không được đang in\n• Hãy đứng quan sát, sẵn sàng tắt máy nếu có gì bất thường')) return;
+  if (!confirm('Xác nhận lần nữa: bàn in đang trống và bạn đang đứng cạnh máy?')) return;
+  await api('/api/harvest/dryrun', { method: 'POST', body: { confirm: true } });
+  toast('Đã gửi lệnh chạy thử. Quan sát đầu in: hạ xuống phía sau vùng vật rồi đi ra phía trước.', 6000);
+});
+$('#hvDryOk').onclick = act(async () => {
+  if (!confirm('Đầu in đã đi đúng đường: vào phía sau, đi thẳng ra mép trước, không va chạm gì?')) return;
+  renderHarvest(await api('/api/harvest/dryrun-ok', { method: 'POST' }));
+  toast('Đã ghi nhận. Giờ có thể bật tự gạt sản phẩm.');
+});
+$('#hvOn').onchange = act(async () => {
+  if ($('#hvOn').checked && !confirm('Bật tự gạt sản phẩm cho hàng đợi? Máy sẽ tự in file kế tiếp sau khi gạt.')) { $('#hvOn').checked = false; return; }
+  await hvPost({ enabled: $('#hvOn').checked });
+});
+
 $('#qPaused').onchange = act(async () => { S.queue = await api('/api/queue/pause', { method: 'POST', body: { paused: $('#qPaused').checked } }); renderQueue(); });
 $('#btnQGo').onclick = act(async () => {
   if (!confirm('Bàn in đã sạch và sẵn sàng cho file tiếp theo?')) return;
