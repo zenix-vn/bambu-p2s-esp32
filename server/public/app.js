@@ -81,7 +81,7 @@ function connectWs() {
 document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
   document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== 'tab-' + b.dataset.tab));
-  if (b.dataset.tab === 'sd' && !S.printerFiles[sdDir]) loadSd();
+  if (b.dataset.tab === 'sd' && SD_DIRS.some((d) => !S.printerFiles[d])) loadSd();
   if (b.dataset.tab === 'history') loadHistory();
   if (b.dataset.tab === 'log') loadShares();
 }));
@@ -346,38 +346,50 @@ $('#dlgClose').onclick = closeDlg;
 $('#dlg').onclick = (e) => { if (e.target.id === 'dlg') closeDlg(); };
 
 // ------------------------------------------------------------ printer storage
-let sdDir = '/';
+// Print files only: the USB root plus the printer's /cache folder (newest first).
+// Folders (export logs, ipcam, timelapse, System Volume Information) and other files are hidden.
+const SD_DIRS = ['/', '/cache'];
+const PRINT_RE = /\.(3mf|gcode)$/i;
 const loadSd = act(async () => {
-  $('#sdInfo').textContent = 'Đang đọc bộ nhớ máy in qua ESP32…';
-  await api('/api/printer/ls', { method: 'POST', body: { path: sdDir } });
+  $('#sdInfo').textContent = 'Đang đọc USB máy in qua ESP32…';
+  for (const path of SD_DIRS) await api('/api/printer/ls', { method: 'POST', body: { path } });
 });
 $('#btnLs').onclick = loadSd;
-const goDir = (d) => { sdDir = d; renderSd(); if (!S.printerFiles[d]) loadSd(); };
-$('#sdUp').onclick = () => { if (sdDir !== '/') goDir(sdDir.slice(0, sdDir.lastIndexOf('/')) || '/'); };
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function ftpDate(m) { // "Nov 26 16:07" (this year) or "Nov 26 2025"
+  const p = String(m || '').trim().split(/\s+/); if (p.length < 3) return 0;
+  const now = new Date(), mon = Math.max(0, MON.indexOf(p[0])), day = +p[1] || 1;
+  if (p[2].includes(':')) {
+    const [h, mi] = p[2].split(':').map(Number);
+    let t = new Date(now.getFullYear(), mon, day, h, mi).getTime();
+    if (t > now.getTime() + 86400e3) t = new Date(now.getFullYear() - 1, mon, day, h, mi).getTime();
+    return t;
+  }
+  return new Date(+p[2] || 1970, mon, day).getTime();
+}
 
 function renderSd() {
-  const dir = sdDir;
-  $('#sdDir').textContent = dir === '/' ? '/ (thẻ nhớ)' : dir;
-  $('#sdUp').disabled = dir === '/';
-  const d = S.printerFiles[dir];
-  if (!d) { $('#sdList').innerHTML = ''; return; }
-  const dirs = d.items.filter((x) => x.d && x.n !== 'System Volume Information').sort((a, b) => a.n.localeCompare(b.n));
-  const items = d.items.filter((x) => !x.d).sort((a, b) => a.n.localeCompare(b.n));
+  const loaded = SD_DIRS.filter((d) => S.printerFiles[d]);
+  if (!loaded.length) { $('#sdList').innerHTML = ''; return; }
+  const items = loaded.flatMap((d) => S.printerFiles[d].items.filter((x) => !x.d && PRINT_RE.test(x.n))
+    .map((x) => ({ ...x, dir: d, path: (d === '/' ? '/' : d + '/') + x.n })))
+    .sort((a, b) => ftpDate(b.m) - ftpDate(a.m));
   const total = items.reduce((s, x) => s + x.s, 0);
-  $('#sdInfo').textContent = `${items.length} file · ${mb(total)} · cập nhật ${new Date(d.at).toLocaleTimeString('vi-VN')}`;
-  const full = (x) => (dir === '/' ? '/' : dir + '/') + x.n;
-  $('#sdList').innerHTML = dirs.map((x) => `<div class="it dir" data-dir="${esc(full(x))}"><span class="fold">${ic('folder')}</span><div class="nm">${esc(x.n)}<small>Thư mục</small></div></div>`).join('') + items.map((x, i) => {
-    const pm = S.pmeta && S.pmeta[full(x)];
-    return `<div class="it">${pm && pm.thumbs.length ? `<img src="${pThumb(full(x), pm.thumbs[0])}">` : '<img>'}
-      <div class="nm">${esc(x.n)}<small>${mb(x.s)} · ${esc(x.m)}</small></div>
+  const at = Math.max(...loaded.map((d) => S.printerFiles[d].at));
+  $('#sdInfo').textContent = `${items.length} file in · ${mb(total)} · cập nhật ${new Date(at).toLocaleTimeString('vi-VN')}`;
+  $('#sdList').innerHTML = items.map((x, i) => {
+    const pm = S.pmeta && S.pmeta[x.path];
+    const pl = pm && pm.plates && pm.plates[0];
+    const extra = pl ? [pl.prediction > 0 ? Math.round(pl.prediction / 60) + ' phút' : '', pl.weight > 0 ? Math.round(pl.weight) + 'g' : ''].filter(Boolean) : [];
+    return `<div class="it">${pm && pm.thumbs.length ? `<img src="${pThumb(x.path, pm.thumbs[0])}">` : '<img>'}
+      <div class="nm">${esc(x.n.replace(/(\.gcode)?\.3mf$/i, ''))}<small>${[mb(x.s), ...extra, esc(x.m), x.dir !== '/' ? 'cache' : ''].filter(Boolean).join(' · ')}</small></div>
       ${/\.3mf$/i.test(x.n) ? `<button class="btn small" data-i="${i}" data-a="print">In</button>` : ''}
       <button class="btn small" data-i="${i}" data-a="rm">${ic('close')}</button></div>`;
-  }).join('') || '<p class="muted small">Trống</p>';
-  $('#sdList').querySelectorAll('[data-dir]').forEach((el) => (el.onclick = () => goDir(el.dataset.dir)));
+  }).join('') || '<p class="muted small">Không có file in trên USB</p>';
   $('#sdList').querySelectorAll('button').forEach((b) => (b.onclick = act(async () => {
     const x = items[+b.dataset.i];
-    if (b.dataset.a === 'print') openPrintDialog({ sdPath: full(x) });
-    else if (confirm('Xoá "' + x.n + '" khỏi thẻ nhớ máy in?')) { await api('/api/printer/rm', { method: 'POST', body: { path: full(x) } }); toast('Đã xoá'); }
+    if (b.dataset.a === 'print') openPrintDialog({ sdPath: x.path });
+    else if (confirm('Xoá "' + x.n + '" khỏi USB máy in?')) { await api('/api/printer/rm', { method: 'POST', body: { path: x.path } }); toast('Đã xoá'); }
   })));
 }
 

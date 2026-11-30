@@ -130,55 +130,68 @@ private fun ServerSource(vm: AppViewModel, ui: UiState) {
     }
 }
 
+private val PRINT_DIRS = listOf("/", "/cache")
+private val PRINT_EXT = Regex("\\.(3mf|gcode)$", RegexOption.IGNORE_CASE)
+private val MONTHS = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+/** sortable key for an FTP LIST date: "Nov 26 16:07" (this year) or "Nov 26 2025" */
+private fun ftpDate(s: String): Long {
+    val p = s.trim().split(Regex("\\s+"))
+    if (p.size < 3) return 0
+    val mon = MONTHS.indexOf(p[0]).coerceAtLeast(0)
+    val day = p[1].toIntOrNull() ?: 0
+    val cal = java.util.Calendar.getInstance()
+    val (year, hm) = if (':' in p[2]) cal.get(java.util.Calendar.YEAR) to (p[2].substringBefore(':').toInt() * 60 + p[2].substringAfter(':').toInt())
+                     else (p[2].toIntOrNull() ?: 0) to 0
+    var key = ((year * 12L + mon) * 31 + day) * 1440 + hm
+    // "this year" dates in the future belong to last year
+    val now = ((cal.get(java.util.Calendar.YEAR) * 12L + cal.get(java.util.Calendar.MONTH)) * 31 + cal.get(java.util.Calendar.DAY_OF_MONTH) + 1) * 1440
+    if (':' in p[2] && key > now) key -= 12L * 31 * 1440
+    return key
+}
+
 @Composable
 private fun PrinterSource(vm: AppViewModel, ui: UiState, onPrintSd: (String) -> Unit) {
-    var dir by rememberSaveable { mutableStateOf("/") }
+    // Print files only: the USB root plus the printer's "cache" folder, newest first.
+    // Folders (export logs, ipcam, timelapse, System Volume Information) and other files are hidden.
     var del by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(dir) { if (ui.printerFiles[dir] == null) vm.listPrinter(dir) }
+    LaunchedEffect(Unit) { PRINT_DIRS.filter { ui.printerFiles[it] == null }.takeIf { it.isNotEmpty() }?.let { vm.listPrinter(it) } }
     del?.let { path -> ConfirmDialog("Xoá khỏi máy in?", path.substringAfterLast('/'), "Xoá", danger = true, onDismiss = { del = null }) { vm.deletePrinterFile(path) } }
-    val all = ui.printerFiles[dir] ?: emptyList()
-    val dirs = all.filter { it.dir && it.name != "System Volume Information" && it.name != "." && it.name != ".." }.sortedBy { it.name.lowercase() }
-    val files = all.filter { !it.dir }.sortedBy { it.name.lowercase() }
-    fun full(n: String) = (if (dir == "/") "/" else "$dir/") + n
+    val files = PRINT_DIRS.flatMap { d -> (ui.printerFiles[d] ?: emptyList()).filter { !it.dir && PRINT_EXT.containsMatchIn(it.name) }.map { d to it } }
+        .sortedByDescending { ftpDate(it.second.date) }
 
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalIconButton({ dir = dir.substringBeforeLast('/', "").ifEmpty { "/" } }, enabled = dir != "/") { Icon(Icons.Rounded.ArrowUpward, "Thư mục cha") }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(if (dir == "/") "Thẻ nhớ" else dir.substringAfterLast('/'), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (files.isNotEmpty()) "${files.size} file · ${fmtMb(files.sumOf { it.size })}" else dir, style = MaterialTheme.typography.bodySmall)
+                Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(P2SColors.Accent.copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Usb, null, tint = P2SColors.Accent)
                 }
-                FilledTonalIconButton({ vm.listPrinter(dir) }, enabled = !ui.loadingFiles) {
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("USB máy in", style = MaterialTheme.typography.titleMedium)
+                    Text(if (files.isNotEmpty()) "${files.size} file in · ${fmtMb(files.sumOf { it.second.size })}" else "File in sẵn trong máy", style = MaterialTheme.typography.bodySmall)
+                }
+                FilledTonalIconButton({ vm.listPrinter(PRINT_DIRS) }, enabled = !ui.loadingFiles) {
                     if (ui.loadingFiles) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.Refresh, "Tải lại")
                 }
             }
         }
-        items(dirs, key = { "d:" + it.name }) { d ->
-            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.clickable { dir = full(d.name) }) {
-                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Folder, null, tint = P2SColors.Accent)
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(d.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Icon(Icons.Rounded.ChevronRight, null, tint = P2SColors.Muted)
-                }
-            }
-        }
-        if (files.isEmpty() && dirs.isEmpty() && !ui.loadingFiles) item { EmptyHint(Icons.Rounded.SdCard, "Không có file") }
-        items(files, key = { it.name }) { f ->
-            val path = full(f.name)
+        if (files.isEmpty() && !ui.loadingFiles) item { EmptyHint(Icons.Rounded.Usb, "Không có file in trên USB") }
+        items(files, key = { it.first + "/" + it.second.name }) { (dir, f) ->
+            val path = (if (dir == "/") "/" else "$dir/") + f.name
             val pm = ui.pmeta[path]
             val is3mf = f.name.lowercase().endsWith(".3mf")
             FileRow(
                 thumb = pm?.thumbs?.firstOrNull()?.let { vm.printerThumb(path, it) },
-                title = f.name,
-                sub = listOfNotNull(fmtMb(f.size), pm?.plates?.firstOrNull()?.let { p -> listOfNotNull(p.prediction.takeIf { it > 0 }?.let { fmtMin(it / 60) }, p.weight.takeIf { it > 0 }?.let { "${it.toInt()}g" }).joinToString(" · ").ifEmpty { null } }, f.date).joinToString(" · "),
+                title = f.name.replace(Regex("(\\.gcode)?\\.3mf$", RegexOption.IGNORE_CASE), ""),
+                sub = listOfNotNull(
+                    fmtMb(f.size),
+                    pm?.plates?.firstOrNull()?.let { p -> listOfNotNull(p.prediction.takeIf { it > 0 }?.let { fmtMin(it / 60) }, p.weight.takeIf { it > 0 }?.let { "${it.toInt()}g" }).joinToString(" · ").ifEmpty { null } },
+                    f.date,
+                    if (dir != "/") "cache" else null,
+                ).joinToString(" · "),
                 onClick = if (is3mf) ({ onPrintSd(path) }) else null,
                 onDelete = { del = path },
-                placeholder = if (is3mf) P2SIcons.Upload3mf else Icons.Rounded.InsertDriveFile,
             )
         }
         item { Spacer(Modifier.height(8.dp)) }

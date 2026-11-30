@@ -232,10 +232,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun queuePause(p: Boolean) = launchSafe { _ui.update { it.copy(queue = Parse.queue(api.post("/api/queue/pause", JSONObject().put("paused", p)))) } }
     fun queueGo() = launchSafe { api.post("/api/queue/go"); toast("Đang chép & in file kế tiếp…") }
 
-    fun listPrinter(path: String) {
+    fun listPrinter(path: String) = listPrinter(listOf(path))
+
+    /** list several printer folders one after another (the ESP32 runs one FTPS job at a time) */
+    fun listPrinter(paths: List<String>) {
         _ui.update { it.copy(loadingFiles = true) }
         launchSafe {
-            try { api.post("/api/printer/ls", JSONObject().put("path", path)) } finally { _ui.update { it.copy(loadingFiles = false) } }
+            try { for (p in paths) api.post("/api/printer/ls", JSONObject().put("path", p)) } finally { _ui.update { it.copy(loadingFiles = false) } }
         }
     }
 
