@@ -36,6 +36,14 @@ static int fan_pct(const char *v, int len)
     return (p + 5) / 10 * 10;
 }
 
+static const char *v_str_tmp(char *buf, size_t n, const char *v, int len)
+{
+    int l = len < (int)n - 1 ? len : (int)n - 1;
+    memcpy(buf, v, l);
+    buf[l] = 0;
+    return buf;
+}
+
 static void on_value(const jw_path_t *p, const char *v, int len, char type, void *vctx)
 {
     parse_ctx_t *ctx = vctx;
@@ -77,9 +85,13 @@ static void on_value(const jw_path_t *p, const char *v, int len, char type, void
         return;
     }
     if (M("print.device.ctc.info.temp")) { s->chamber = atof(v); return; }
-    if (M("print.hms.#.attr")) {
-        int i = jw_index(p, 0) + 1;
-        if (i > s->hms_count) s->hms_count = i;
+    if (M("print.hms.#.attr") || M("print.hms.#.code")) {
+        int i = jw_index(p, 0);
+        if (i + 1 > s->hms_count) s->hms_count = i + 1;
+        if (i >= 0 && i < 6) {
+            uint32_t val = (uint32_t)strtoul(v_str_tmp(tmp, sizeof(tmp), v, len), NULL, 10);
+            if (p->key[3][0] == 'a') s->hms_attr[i] = val; else s->hms_code[i] = val;
+        }
         return;
     }
     if (M("print.lights_report.#.node") || M("print.lights_report.#.mode")) {
@@ -91,6 +103,11 @@ static void on_value(const jw_path_t *p, const char *v, int len, char type, void
         return;
     }
     if (M("print.ams.tray_now")) { s->tray_now = atoi(v); return; }
+    if (M("print.ams.ams.#.humidity_raw")) {
+        int a = jw_index(p, 0);
+        if (a >= 0 && a < 4) s->ams_hum_raw[a] = atoi(v);
+        return;
+    }
     if (M("print.ams.ams.#.humidity") || M("print.ams.ams.#.temp")) {
         int a = jw_index(p, 0);
         if (a >= 0 && a < 4) {
@@ -140,7 +157,11 @@ static void handle_message(const char *data, int len)
     parse_ctx_t ctx = {0};
     xSemaphoreTake(g_ps_lock, portMAX_DELAY);
     memcpy(&before, &g_ps, sizeof(before));
-    if (memmem(data, len, "\"hms\":[", 7)) g_ps.hms_count = 0;
+    if (memmem(data, len, "\"hms\":[", 7)) {
+        g_ps.hms_count = 0;
+        memset(g_ps.hms_attr, 0, sizeof(g_ps.hms_attr));
+        memset(g_ps.hms_code, 0, sizeof(g_ps.hms_code));
+    }
     int r = jw_parse(data, len, on_value, &ctx);
     for (int i = 0; i < 4; i++) {
         if (!strcmp(ctx.light_node[i], "chamber_light") && ctx.light_mode[i][0])
@@ -322,13 +343,16 @@ int printer_status_json(char *b, size_t n)
     json_str(b, n, &pos, s->gcode_file);
     pos += snprintf(b + pos, n - pos, ",\"ams\":[");
     for (int a = 0; a < s->ams_count && a < 4; a++) {
-        pos += snprintf(b + pos, n - pos, "%s{\"h\":%d,\"tp\":%.1f,\"tr\":[", a ? "," : "", s->ams_humidity[a], s->ams_temp[a]);
+        pos += snprintf(b + pos, n - pos, "%s{\"h\":%d,\"hr\":%d,\"tp\":%.1f,\"tr\":[", a ? "," : "", s->ams_humidity[a], s->ams_hum_raw[a], s->ams_temp[a]);
         for (int t = 0; t < 4; t++) {
             if (t) pos += snprintf(b + pos, n - pos, ",");
             add_tray(b, n, &pos, &s->tray[a * 4 + t]);
         }
         pos += snprintf(b + pos, n - pos, "]}");
     }
+    pos += snprintf(b + pos, n - pos, "],\"hmsl\":[");
+    for (int i = 0; i < s->hms_count && i < 6; i++)
+        pos += snprintf(b + pos, n - pos, "%s[\"%08lX\",\"%08lX\"]", i ? "," : "", (unsigned long)s->hms_attr[i], (unsigned long)s->hms_code[i]);
     pos += snprintf(b + pos, n - pos, "],\"vt\":");
     add_tray(b, n, &pos, &s->vt_tray);
     pos += snprintf(b + pos, n - pos, "}");

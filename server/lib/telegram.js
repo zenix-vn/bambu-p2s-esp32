@@ -6,15 +6,11 @@ class Telegram {
   constructor(cfgFile, onCommand) {
     this.cfgFile = cfgFile;
     this.onCommand = onCommand;
-    this.cfg = Object.assign(
-      {
-        token: '',
-        chatId: '',
-        enabled: true,
-        events: { start: true, finish: true, failed: true, pause: true, resume: false, hms: true, offline: true, upload: true },
-      },
-      fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {}
-    );
+    this.onCallback = null; // set by the server: async (data) => answer text
+    const defEvents = { start: true, finish: true, failed: true, pause: true, resume: false, hms: true, offline: true, upload: true, humidity: true };
+    const saved = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+    this.cfg = Object.assign({ token: '', chatId: '', enabled: true }, saved);
+    this.cfg.events = Object.assign({}, defEvents, saved.events || {});
     this.offset = 0;
     this.polling = false;
     this.pollGen = 0;
@@ -92,6 +88,13 @@ class Telegram {
     return this.call('sendMessage', { chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true });
   }
 
+  // buttons: [[{ text, callback_data }]]
+  sendButtons(html, buttons) {
+    if (!this.ready() || !this.cfg.enabled) return Promise.resolve(false);
+    return this.call('sendMessage', { chat_id: this.cfg.chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: buttons } });
+  }
+
   async sendPhoto(html, file, chatId = this.cfg.chatId) {
     const fd = new FormData();
     fd.append('chat_id', chatId);
@@ -131,10 +134,19 @@ class Telegram {
     const loop = async () => {
       while (gen === this.pollGen && this.cfg.token) {
         try {
-          const ups = await this.call('getUpdates', { timeout: 50, offset: this.offset, allowed_updates: ['message'] });
+          const ups = await this.call('getUpdates', { timeout: 50, offset: this.offset, allowed_updates: ['message', 'callback_query'] });
           if (gen !== this.pollGen) return;
           for (const u of ups) {
             this.offset = u.update_id + 1;
+            const cq = u.callback_query;
+            if (cq) {
+              if (!this.cfg.chatId || String(cq.message?.chat?.id) !== String(this.cfg.chatId)) continue;
+              let answer = '';
+              try { answer = this.onCallback ? (await this.onCallback(cq.data)) || '' : ''; } catch (e) { answer = '⚠ ' + e.message; }
+              await this.call('answerCallbackQuery', { callback_query_id: cq.id, text: answer.slice(0, 190) }).catch(() => {});
+              if (answer) await this.send(esc(answer)).catch(() => {});
+              continue;
+            }
             const m = u.message;
             if (!m || !m.text) continue;
             // remember who wrote last, so "Liên kết chat" works even after this loop consumed the update

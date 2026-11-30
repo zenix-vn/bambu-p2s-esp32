@@ -7,6 +7,7 @@
 #include "esp_system.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "qrcode.h"
 
 #define C_BG RGB(10, 14, 28)
 #define C_PANEL RGB(22, 30, 52)
@@ -28,6 +29,42 @@ static char s_toast[64];
 static uint32_t s_toast_ms;
 static int s_page;
 static uint32_t s_page_ms;
+
+// ---- 64x64 preview of the current print (sent by the server in 16-row chunks)
+#define THUMB_X 252
+#define THUMB_Y 56
+static volatile bool s_thumb_valid;   // something is drawn in the thumbnail box
+static volatile bool s_thumb_wanted;  // ask the server for it
+static char s_thumb_task[96];
+static uint32_t s_thumb_req_ms;
+
+void ui_thumb_rows(int y, int rows, const uint8_t *px)
+{
+    if (s_page != 0) return;
+    gfx_bitmap(THUMB_X, THUMB_Y + y, 64, rows, px);
+    s_thumb_valid = true;
+}
+
+void ui_thumb_none(void)
+{
+    if (s_page != 0) return;
+    gfx_fill(THUMB_X, THUMB_Y, 64, 64, C_BG);
+    s_thumb_valid = false;
+}
+
+static void thumb_check(const char *task)
+{
+    // new job, or the screen was redrawn: request the preview again
+    if (strcmp(task, s_thumb_task)) {
+        strlcpy(s_thumb_task, task, sizeof(s_thumb_task));
+        s_thumb_wanted = true;
+    }
+    if (s_thumb_wanted && g_cloud.connected && millis() - s_thumb_req_ms > 5000) {
+        s_thumb_req_ms = millis();
+        if (!task[0]) { ui_thumb_none(); s_thumb_wanted = false; return; }
+        if (cloud_send_text("{\"t\":\"thumb_req\"}", 500)) s_thumb_wanted = false;
+    }
+}
 
 void ui_toast(const char *msg)
 {
@@ -84,6 +121,8 @@ static void draw_static_main(void)
     gfx_fill(0, 28, LCD_W, 1, C_PANEL);
     gfx_fill(0, 150, LCD_W, 40, C_PANEL);
     invalidate();
+    s_thumb_valid = false;
+    s_thumb_wanted = true;
 }
 
 static void draw_main(void)
@@ -109,13 +148,13 @@ static void draw_main(void)
     // big percent + details
     snprintf(b, sizeof(b), "%d%%", s.percent);
     label(6, 4, 58, 140, 56, b, &font_xl, C_TEXT, C_BG, AL_CENTER);
-    snprintf(b, sizeof(b), "Lớp %d / %d", s.layer, s.total_layers);
-    label(7, 150, 58, 166, 18, b, &font_sm, C_DIM, C_BG, AL_LEFT);
+    snprintf(b, sizeof(b), "Lớp %d/%d", s.layer, s.total_layers);
+    label(7, 148, 58, 100, 18, b, &font_sm, C_DIM, C_BG, AL_LEFT);
     fmt_time(t, sizeof(t), s.remaining_min);
     snprintf(b, sizeof(b), "Còn %s", t);
-    label(8, 150, 76, 166, 22, b, &font_md, C_TEXT, C_BG, AL_LEFT);
-    snprintf(b, sizeof(b), "Tốc độ: %s", speed_name(s.spd_lvl));
-    label(9, 150, 98, 166, 18, b, &font_sm, C_DIM, C_BG, AL_LEFT);
+    label(8, 148, 76, 100, 22, b, &font_md, C_TEXT, C_BG, AL_LEFT);
+    label(9, 148, 98, 100, 18, speed_name(s.spd_lvl), &font_sm, C_DIM, C_BG, AL_LEFT);
+    thumb_check(s.subtask);
 
     // progress bar
     static int last_pm = -1; static uint16_t last_bc;
@@ -177,18 +216,51 @@ static void draw_main(void)
     label(30, 4, 218, 312, 20, b, &font_sm, fc, C_BG, AL_LEFT);
 }
 
+static int s_qr_x, s_qr_y, s_qr_scale;
+static void qr_draw(esp_qrcode_handle_t q)
+{
+    int n = esp_qrcode_get_size(q);
+    int sc = s_qr_scale = n * 3 + 8 <= 84 ? 3 : 2;
+    int box = n * sc + 8;
+    gfx_fill(s_qr_x, s_qr_y, box, box, RGB(255, 255, 255));
+    for (int y = 0; y < n; y++) {
+        int x = 0;
+        while (x < n) {  // draw horizontal runs of dark modules
+            if (!esp_qrcode_get_module(q, x, y)) { x++; continue; }
+            int x0 = x;
+            while (x < n && esp_qrcode_get_module(q, x, y)) x++;
+            gfx_fill(s_qr_x + 4 + x0 * sc, s_qr_y + 4 + y * sc, (x - x0) * sc, sc, 0);
+        }
+    }
+}
+
+static void draw_qr(void)
+{
+    // web app address derived from the websocket URL (wss://host/ws/device -> https://host/)
+    char url[100];
+    const char *h = strstr(g_cfg.server_url, "://");
+    h = h ? h + 3 : g_cfg.server_url;
+    int n = 0;
+    while (h[n] && h[n] != '/' && n < 80) n++;
+    snprintf(url, sizeof(url), "%s://%.*s/", strncmp(g_cfg.server_url, "wss", 3) ? "http" : "https", n, h);
+    s_qr_x = 232;
+    s_qr_y = 40;
+    esp_qrcode_config_t cfg = {.display_func = qr_draw, .max_qrcode_version = 5, .qrcode_ecc_level = ESP_QRCODE_ECC_LOW};
+    esp_qrcode_generate(&cfg, url);
+}
+
 static void draw_info(void)
 {
     char b[140];
     label(0, 6, 4, 308, 26, "Thông tin thiết bị", &font_md, C_ACCENT, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "IP: %s  (%d dBm)", g_net.ip[0] ? g_net.ip : "--", g_net.rssi);
-    label(1, 6, 36, 308, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
+    label(1, 6, 36, 222, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "WiFi: %s", g_cfg.wifi_ssid);
-    label(2, 6, 58, 308, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
+    label(2, 6, 58, 222, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "Máy in: %s", g_cfg.printer_ip);
-    label(3, 6, 80, 308, 20, b, &font_sm, g_ps.connected ? C_GREEN : C_RED, C_BG, AL_LEFT);
+    label(3, 6, 80, 222, 20, b, &font_sm, g_ps.connected ? C_GREEN : C_RED, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "SN: %s", g_cfg.printer_serial);
-    label(4, 6, 102, 308, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
+    label(4, 6, 102, 222, 20, b, &font_sm, C_TEXT, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "%s", g_cfg.server_url);
     label(5, 6, 124, 308, 20, b, &font_sm, g_cloud.connected ? C_GREEN : C_RED, C_BG, AL_LEFT);
     snprintf(b, sizeof(b), "RAM trống: %u KB (thấp nhất %u KB)", (unsigned)esp_get_free_heap_size() / 1024,
@@ -223,7 +295,7 @@ static void ui_task(void *arg)
                 s_page = !s_page;
                 s_page_ms = now;
                 gfx_fill(0, 0, LCD_W, LCD_H, C_BG);
-                if (s_page == 0) draw_static_main(); else invalidate();
+                if (s_page == 0) draw_static_main(); else { invalidate(); draw_qr(); }
             }
         }
         if (s_page == 1 && now - s_page_ms > 20000) { s_page = 0; draw_static_main(); }

@@ -11,6 +11,8 @@ const { spawn } = require('child_process');
 const { parse3mf } = require('./lib/threemf');
 const { Telegram } = require('./lib/telegram');
 const { Notifier } = require('./lib/notifier');
+const { Hms } = require('./lib/hms');
+const { History } = require('./lib/history');
 
 // ---------------------------------------------------------------- config
 const PORT = +process.env.PORT || 8460;
@@ -44,7 +46,8 @@ if (!fs.existsSync(secretFile)) fs.writeFileSync(secretFile, crypto.randomBytes(
 const SECRET = fs.readFileSync(secretFile, 'utf8').trim();
 const settingsFile = path.join(DATA_DIR, 'settings.json');
 const settings = Object.assign(
-  { urlMode: 'sdcard', defaultBedLeveling: true, defaultTimelapse: false, defaultFlowCali: false, defaultVibrationCali: false },
+  { urlMode: 'sdcard', defaultBedLeveling: true, defaultTimelapse: false, defaultFlowCali: false, defaultVibrationCali: false,
+    filamentPrice: 350000, autoLightOffMin: 0, amsHumidityAlert: 40 },
   fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {}
 );
 const saveSettings = () => fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
@@ -91,6 +94,14 @@ function updateJob(j, patch) {
   Object.assign(j, patch, { updatedAt: now() });
   broadcast({ t: 'job', job: publicJob(j) });
   if (j.type === 'upload' && before !== j.status && (j.status === 'done' || j.status === 'error')) notifier.onUpload(j);
+  if (j.queueEntry && before !== 'error' && j.status === 'error') {
+    // put the file back at the front and stop the queue so nothing else starts unattended
+    state.queue.items.unshift(j.queueEntry);
+    state.queue.paused = true;
+    queueStarting = null;
+    saveQueue();
+    tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\n${escHtml(j.printerName)}: ${escHtml(j.err || '')}`).catch(() => {});
+  }
 }
 function newJob(type, title, extra = {}) {
   const j = { id: uid(), type, title, status: 'queued', createdAt: now(), updatedAt: now(), ...extra };
@@ -174,7 +185,120 @@ Thông báo tự động: bắt đầu in, in xong, in lỗi, tạm dừng, cả
   }
 });
 const notifier = new Notifier(tg, { stateFile: path.join(DATA_DIR, 'notify-state.json'), thumbFor, baseUrl: PUBLIC_URL, log: (t) => log(t),
-  liveShot: () => takeSnapshot(10000).then(() => SNAP_FILE) });
+  liveShot: () => takeSnapshot(10000).then(() => SNAP_FILE), describe: (p) => (p && p.problems) || [], settings });
+
+// ---------------------------------------------------------------- HMS, history, queue, shares
+const hms = new Hms(path.join(DATA_DIR, 'hms_22E.json'));
+function findFileForTask(task) {
+  if (!task) return null;
+  const norm = (n) => String(n).normalize('NFC').replace(/(\.gcode)?\.3mf$/i, '').trim().toLowerCase();
+  return listFiles().find((x) => norm(x.name) === norm(task) || norm(x.name).endsWith(norm(task))) || null;
+}
+const history = new History(path.join(DATA_DIR, 'history.json'), {
+  metaFor: (task, plate) => {
+    const f = findFileForTask(task);
+    if (!f) return null;
+    return { fileId: f.id, hasThumb: (f.thumbs || []).length > 0, plate: (f.plates || []).find((x) => x.index === plate) || (f.plates || [])[0] };
+  },
+});
+
+// print queue: next file starts only after someone confirms the bed is clear
+const QUEUE_FILE = path.join(DATA_DIR, 'queue.json');
+state.queue = Object.assign({ items: [], waitingClear: false, paused: false },
+  fs.existsSync(QUEUE_FILE) ? JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')) : {});
+let queueStarting = null;
+function saveQueue() {
+  fs.writeFileSync(QUEUE_FILE, JSON.stringify(state.queue));
+  broadcast({ t: 'queue', queue: state.queue });
+}
+const IDLE_STATES = ['IDLE', 'FINISH', 'FAILED'];
+const uploadBusy = () => state.jobs.some((j) => (j.type === 'upload' || j.type === 'ota') && (j.status === 'running' || j.status === 'queued'));
+function queueTick(p) {
+  const q = state.queue;
+  if (!q.items.length || q.paused || !p || !p.online || p.paused || !state.device.online) return;
+  if (queueStarting) {
+    if (['RUNNING', 'PREPARE'].includes(p.state) || now() - queueStarting > 10 * 60e3) queueStarting = null;
+    return;
+  }
+  if (!IDLE_STATES.includes(p.state) || uploadBusy() || q.waitingClear) return;
+  q.waitingClear = true;
+  saveQueue();
+  const next = q.items[0];
+  log(`Hàng đợi: máy in rảnh, chờ xác nhận dọn bàn để in "${next.name}"`);
+  tg.sendButtons(`🧹 <b>Hàng đợi in</b>\nMáy in đang rảnh. File kế tiếp: <b>${escHtml(next.name)}</b> (plate ${next.plate})\n` +
+    `Còn ${q.items.length} file trong hàng đợi.\nHãy dọn bàn in rồi bấm nút bên dưới.`,
+    [[{ text: '✅ Đã dọn bàn — in tiếp', callback_data: 'queue_go' }], [{ text: '⏸ Tạm dừng hàng đợi', callback_data: 'queue_pause' }]]).catch(() => {});
+}
+function queueGo() {
+  const q = state.queue;
+  if (!q.items.length) throw new Error('Hàng đợi trống');
+  const p = state.status;
+  if (!p || !p.online || !IDLE_STATES.includes(p.state)) throw new Error('Máy in chưa rảnh');
+  if (uploadBusy()) throw new Error('Đang có file khác được chép');
+  const e = q.items[0];
+  const meta = fileMeta(e.fileId);
+  if (!meta) { q.items.shift(); saveQueue(); throw new Error('File không còn trên server, đã bỏ khỏi hàng đợi'); }
+  const job = startCopy(meta, { print: true, plate: e.plate, options: e.options });
+  job.queueEntry = e;
+  q.items.shift();
+  q.waitingClear = false;
+  q.paused = false;
+  queueStarting = now();
+  saveQueue();
+  log(`Hàng đợi: bắt đầu "${e.name}"`);
+  return job;
+}
+function escHtml(s) { return String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
+tg.onCallback = async (data) => {
+  if (data === 'queue_go') { const j = queueGo(); return `Đang chép & in: ${j.printerName}`; }
+  if (data === 'queue_pause') { state.queue.paused = true; state.queue.waitingClear = false; saveQueue(); return 'Đã tạm dừng hàng đợi'; }
+  return '';
+};
+
+// read-only share links
+const SHARES_FILE = path.join(DATA_DIR, 'shares.json');
+let shares = fs.existsSync(SHARES_FILE) ? JSON.parse(fs.readFileSync(SHARES_FILE, 'utf8')) : [];
+const saveShares = () => fs.writeFileSync(SHARES_FILE, JSON.stringify(shares));
+const shareOf = (t) => shares.find((s) => s.token === t);
+const shareSnapAt = new Map();
+
+// 64x64 RGB565 thumbnail for the ESP32 screen
+const thumbCache = new Map();
+function pngToRgb565(file) {
+  if (thumbCache.has(file)) return Promise.resolve(thumbCache.get(file));
+  return new Promise((resolve, reject) => {
+    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-f', 'lavfi', '-i', 'color=c=0x0A0E1C:s=64x64',
+      '-filter_complex', '[0]scale=64:64:force_original_aspect_ratio=decrease[fg];[1][fg]overlay=(W-w)/2:(H-h)/2:format=auto,format=rgb565be',
+      '-frames:v', '1', '-f', 'rawvideo', 'pipe:1']);
+    const out = [];
+    ff.stdout.on('data', (d) => out.push(d));
+    ff.on('error', reject);
+    ff.on('close', () => {
+      const b = Buffer.concat(out);
+      if (b.length !== 64 * 64 * 2) return reject(new Error('thumb convert failed'));
+      thumbCache.set(file, b);
+      resolve(b);
+    });
+  });
+}
+async function sendThumbToDevice() {
+  const p = state.status;
+  const file = p && p.task ? thumbFor(p.task, notifier.plateOf(p)) : null;
+  if (!file) return deviceSend({ t: 'thumb', none: 1 });
+  const px = await pngToRgb565(file).catch(() => null);
+  if (!px) return deviceSend({ t: 'thumb', none: 1 });
+  for (let y = 0; y < 64; y += 16) deviceSend({ t: 'thumb', w: 64, h: 64, y, rows: 16, d: px.subarray(y * 128, (y + 16) * 128).toString('base64') });
+}
+
+function onStatusExtras(p) {
+  const closed = history.onStatus(p);
+  if (closed) {
+    broadcast({ t: 'history_changed' });
+    if (closed.result === 'ok' && +settings.autoLightOffMin > 0)
+      setTimeout(() => sendMqtt(COMMANDS.light({ on: false })).then(() => log('Tự tắt đèn sau khi in xong')).catch(() => {}), settings.autoLightOffMin * 60e3);
+  }
+  queueTick(p);
+}
 
 // request/response with the device (ls, rm, mqtt ack)
 function deviceRequest(msg, timeoutMs = 30000) {
@@ -236,6 +360,23 @@ const COMMANDS = {
   gcode: (a) => ({ print: { sequence_id: seq(), command: 'gcode_line', param: String(a.line || '').slice(0, 500) + '\n' } }),
 };
 
+// extra printer controls
+const busyPrinting = () => ['RUNNING', 'PAUSE', 'PREPARE'].includes(state.status?.state);
+const IDLE_ONLY = new Set(['preheat', 'cooldown', 'load', 'unload', 'home']);
+Object.assign(COMMANDS, {
+  preheat: (a) => ({ print: { sequence_id: seq(), command: 'gcode_line', param: `M140 S${Math.min(110, Math.max(0, +a.bed || 0))}\nM104 S${Math.min(300, Math.max(0, +a.nozzle || 0))}\n` } }),
+  cooldown: () => ({ print: { sequence_id: seq(), command: 'gcode_line', param: 'M140 S0\nM104 S0\n' } }),
+  home: () => ({ print: { sequence_id: seq(), command: 'gcode_line', param: 'G28\n' } }),
+  unload: () => ({ print: { sequence_id: seq(), command: 'ams_change_filament', target: 255, curr_temp: 220, tar_temp: 220 } }),
+  load: (a) => {
+    const t = Math.max(0, Math.min(15, +a.tray || 0));
+    return { print: { sequence_id: seq(), command: 'ams_change_filament', target: t, ams_id: Math.floor(t / 4), slot_id: t % 4, curr_temp: 220, tar_temp: +a.temp || 220 } };
+  },
+  dry_start: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: Math.min(65, Math.max(40, +a.temp || 55)),
+    cooling_temp: 45, duration: Math.min(24, Math.max(1, +a.hours || 6)), humidity: 0, mode: 1, rotate_tray: false } }),
+  dry_stop: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: 0, cooling_temp: 0, duration: 0, humidity: 0, mode: 0, rotate_tray: false } }),
+});
+
 async function sendMqtt(payload) {
   const id = uid();
   const r = await deviceRequest({ t: 'mqtt', id, payload }, 10000);
@@ -270,6 +411,20 @@ function listFiles() {
 }
 function removeFile(id) {
   for (const f of fs.readdirSync(FILES_DIR)) if (f.startsWith(id + '.') || f.startsWith(id + '_')) fs.unlinkSync(path.join(FILES_DIR, f));
+}
+
+// Copy a stored .3mf into the printer (optionally print right after). Returns the job.
+function startCopy(meta, { print, plate, options, printerName } = {}) {
+  if (!state.device.online) throw new Error('ESP32 đang offline');
+  if (uploadBusy()) throw new Error('Đang có file khác được chép, hãy đợi');
+  const name = safeName(printerName || meta.name);
+  const job = newJob('upload', (print ? 'Chép & in: ' : 'Chép: ') + name, {
+    fileId: meta.id, printerName: name, size: meta.size, progress: { done: 0, size: meta.size },
+    print: print ? { plate: +plate || 1, ...(options || {}) } : null,
+  });
+  if (!deviceSend({ t: 'put', id: job.id, name: '/' + name, size: meta.size })) updateJob(job, { status: 'error', err: 'ESP32 offline' });
+  else updateJob(job, { status: 'running', phase: 'Đang mở kết nối FTPS' });
+  return job;
 }
 
 // Stream one stored file to the device (started by "pull").
@@ -340,15 +495,20 @@ function onDeviceMessage(raw) {
     case 'snap_begin':
       snapRx = { id: m.id, chunks: [], size: 0 };
       break;
+    case 'thumb_req':
+      sendThumbToDevice().catch(() => {});
+      break;
     case 'hello':
       state.device.hello = m;
       broadcast({ t: 'device', device: state.device });
       break;
     case 'status':
       state.status = { ...m.p, rssi: m.rssi, heap: m.heap };
+      state.status.problems = hms.describeStatus(state.status);
       state.statusAt = now();
       broadcast({ t: 'status', status: state.status, at: state.statusAt });
       notifier.onStatus(state.status);
+      onStatusExtras(state.status);
       break;
     case 'mqtt_msg': {
       const d = m.data || {};
@@ -478,6 +638,7 @@ function snapshot() {
     files: listFiles(),
     settings,
     snapshot: state.snapshot,
+    queue: state.queue,
   };
 }
 
@@ -508,6 +669,33 @@ async function handle(req, res) {
   if (p === '/api/logout') {
     res.setHeader('Set-Cookie', 'p2s=; Path=/; Max-Age=0');
     return send(res, 200, { ok: true });
+  }
+
+  // --- read-only share pages (no login)
+  let sm;
+  if ((sm = p.match(/^\/s\/([A-Za-z0-9_-]{10,})$/)) && req.method === 'GET') {
+    if (!shareOf(sm[1])) return send(res, 404, 'Link không tồn tại hoặc đã bị thu hồi', 'text/plain; charset=utf-8');
+    return serveStatic(req, res, '/share.html') || send(res, 404, 'not found');
+  }
+  if ((sm = p.match(/^\/api\/share\/([A-Za-z0-9_-]{10,})\/(state|snapshot\.jpg|snap)$/))) {
+    const sh = shareOf(sm[1]);
+    if (!sh) return send(res, 404, { error: 'Link không hợp lệ' });
+    if (sm[2] === 'state') {
+      const s = state.status || {};
+      return send(res, 200, { name: sh.name, online: state.device.online, snapshot: state.snapshot || null,
+        status: { state: s.state, online: s.online, paused: s.paused, pct: s.pct, remain: s.remain, layer: s.layer, layers: s.layers,
+          noz: s.noz, nozT: s.nozT, bed: s.bed, bedT: s.bedT, cham: s.cham, task: s.task, problems: s.problems || [] } });
+    }
+    if (sm[2] === 'snapshot.jpg') {
+      if (!fs.existsSync(SNAP_FILE)) return send(res, 404, { error: 'Chưa có ảnh' });
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' });
+      return fs.createReadStream(SNAP_FILE).pipe(res);
+    }
+    if (sm[2] === 'snap' && req.method === 'POST') {
+      if (now() - (shareSnapAt.get(sh.token) || 0) < 60e3) return send(res, 429, { error: 'Mỗi phút chỉ chụp được 1 ảnh' });
+      shareSnapAt.set(sh.token, now());
+      try { return send(res, 200, await takeSnapshot(30000)); } catch (e) { return send(res, 400, { error: e.message }); }
+    }
   }
 
   if (p.startsWith('/api/')) {
@@ -577,15 +765,7 @@ async function api(req, res, u, p) {
     if (state.jobs.some((j) => j.type === 'upload' && (j.status === 'running' || j.status === 'queued')))
       return send(res, 409, { error: 'Đang có file khác được chép, hãy đợi' });
     const b = await readJson(req);
-    const printerName = safeName(b.printerName || meta.name);
-    const job = newJob('upload', (b.print ? 'Chép & in: ' : 'Chép: ') + printerName, {
-      fileId: meta.id, printerName, size: meta.size, progress: { done: 0, size: meta.size },
-      print: b.print ? { plate: +b.plate || 1, ...b.options } : null,
-    });
-    if (!deviceSend({ t: 'put', id: job.id, name: '/' + printerName, size: meta.size })) {
-      updateJob(job, { status: 'error', err: 'ESP32 offline' });
-    } else updateJob(job, { status: 'running', phase: 'Đang mở kết nối FTPS' });
-    return send(res, 200, publicJob(job));
+    return send(res, 200, publicJob(startCopy(meta, { print: b.print, plate: b.plate, options: b.options, printerName: b.printerName })));
   }
   if ((mm = p.match(/^\/api\/jobs\/([0-9a-f]+)\/cancel$/)) && m === 'POST') {
     const job = state.jobs.find((j) => j.id === mm[1]);
@@ -631,6 +811,8 @@ async function api(req, res, u, p) {
       throw new Error('Lệnh tạm dừng/dừng cần được xác nhận');
     const f = COMMANDS[b.action];
     if (!f) throw new Error('Lệnh không hợp lệ');
+    if (IDLE_ONLY.has(b.action) && busyPrinting()) throw new Error('Máy in đang in, không thể thực hiện lệnh này');
+    if ((b.action === 'load' || b.action === 'unload') && b.confirm !== true) throw new Error('Cần xác nhận');
     await sendMqtt(f(b));
     log(`Lệnh: ${b.action}${b.level ? ' ' + b.level : ''}${b.on !== undefined ? (b.on ? ' bật' : ' tắt') : ''}${b.line ? ' ' + b.line : ''}`);
     return send(res, 200, { ok: true });
@@ -649,6 +831,57 @@ async function api(req, res, u, p) {
     broadcast({ t: 'settings', settings });
     return send(res, 200, settings);
   }
+  // --- history & statistics
+  if (p === '/api/history' && m === 'GET') return send(res, 200, { items: history.items.slice(0, 300), stats: history.stats(+settings.filamentPrice || 0) });
+  if ((mm = p.match(/^\/api\/history\/([0-9a-f]+)$/)) && m === 'DELETE') { history.remove(mm[1]); return send(res, 200, { ok: true }); }
+  // --- queue
+  if (p === '/api/queue' && m === 'GET') return send(res, 200, state.queue);
+  if (p === '/api/queue' && m === 'POST') {
+    const b = await readJson(req);
+    const meta = fileMeta(b.fileId);
+    if (!meta) throw new Error('Không tìm thấy file');
+    const e = { id: uid(), fileId: meta.id, name: safeName(meta.name), plate: +b.plate || 1, options: b.options || {}, addedAt: now() };
+    state.queue.items.push(e);
+    saveQueue();
+    log(`Thêm vào hàng đợi: ${e.name} (plate ${e.plate})`);
+    queueTick(state.status);
+    return send(res, 200, state.queue);
+  }
+  if ((mm = p.match(/^\/api\/queue\/([0-9a-f]+)$/)) && m === 'DELETE') {
+    state.queue.items = state.queue.items.filter((x) => x.id !== mm[1]);
+    if (!state.queue.items.length) state.queue.waitingClear = false;
+    saveQueue();
+    return send(res, 200, state.queue);
+  }
+  if ((mm = p.match(/^\/api\/queue\/([0-9a-f]+)\/up$/)) && m === 'POST') {
+    const i = state.queue.items.findIndex((x) => x.id === mm[1]);
+    if (i > 0) { const [x] = state.queue.items.splice(i, 1); state.queue.items.splice(i - 1, 0, x); saveQueue(); }
+    return send(res, 200, state.queue);
+  }
+  if (p === '/api/queue/go' && m === 'POST') return send(res, 200, publicJob(queueGo()));
+  if (p === '/api/queue/pause' && m === 'POST') {
+    const b = await readJson(req);
+    state.queue.paused = !!b.paused;
+    if (state.queue.paused) state.queue.waitingClear = false;
+    saveQueue();
+    queueTick(state.status);
+    return send(res, 200, state.queue);
+  }
+  // --- share links
+  if (p === '/api/shares' && m === 'GET') return send(res, 200, shares);
+  if (p === '/api/shares' && m === 'POST') {
+    const b = await readJson(req);
+    const sh = { token: crypto.randomBytes(12).toString('base64url'), name: String(b.name || 'Chia sẻ').slice(0, 40), createdAt: now() };
+    shares.push(sh);
+    saveShares();
+    return send(res, 200, shares);
+  }
+  if ((mm = p.match(/^\/api\/shares\/([A-Za-z0-9_-]+)$/)) && m === 'DELETE') {
+    shares = shares.filter((s) => s.token !== mm[1]);
+    saveShares();
+    return send(res, 200, shares);
+  }
+  if (p === '/api/hms' && m === 'GET') return send(res, 200, hms.describeStatus(state.status));
   if (p === '/api/telegram' && m === 'GET') return send(res, 200, tg.publicCfg());
   if (p === '/api/telegram' && m === 'POST') return send(res, 200, await tg.update(await readJson(req)));
   if (p === '/api/telegram/detect' && m === 'POST') {

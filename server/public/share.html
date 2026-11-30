@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<meta name="robots" content="noindex">
+<link rel="icon" href="/icon.svg">
+<title>Máy in 3D — trạng thái</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><div class="brand">P2S</div><div id="chip" class="chip">—</div><div class="dots small muted" id="nm"></div></header>
+<main style="padding-bottom:30px">
+  <div class="card hero">
+    <div class="task" id="task">—</div>
+    <div class="heroRow">
+      <div class="ring"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" class="track"/><circle id="arc" cx="60" cy="60" r="52" class="arc"/></svg><div id="pct" class="pct">0%</div></div>
+      <div class="heroInfo">
+        <div><span class="muted">Còn lại</span><b id="remain">—</b></div>
+        <div><span class="muted">Xong lúc</span><b id="eta">—</b></div>
+        <div><span class="muted">Lớp</span><b id="layer">—</b></div>
+      </div>
+    </div>
+    <div id="probs"></div>
+  </div>
+  <div class="card cam">
+    <div class="row between"><b>📷 Camera</b><span id="camTime" class="small muted"></span></div>
+    <div class="camBox"><img id="camImg" alt=""><span id="camMsg" class="muted small">Chưa có ảnh</span></div>
+    <div class="row gap"><button class="btn primary" id="snap">📷 Chụp ảnh mới</button></div>
+  </div>
+  <div class="grid3">
+    <div class="card stat"><span class="muted">Đầu phun</span><b id="noz">—</b></div>
+    <div class="card stat"><span class="muted">Bàn nhiệt</span><b id="bed">—</b></div>
+    <div class="card stat"><span class="muted">Buồng</span><b id="cham">—</b></div>
+  </div>
+  <p class="small muted" style="text-align:center">Trang chỉ xem · tự cập nhật mỗi 10 giây</p>
+</main>
+<div id="toast" class="toast hidden"></div>
+<script>
+'use strict';
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const token = location.pathname.split('/').pop();
+const base = '/api/share/' + token;
+const ST = { RUNNING: ['ĐANG IN', '#22c55e'], PAUSE: ['TẠM DỪNG', '#eab308'], FINISH: ['HOÀN TẤT', '#38bdf8'], FAILED: ['LỖI', '#ef4444'], PREPARE: ['CHUẨN BỊ', '#f97316'], IDLE: ['SẴN SÀNG', '#38bdf8'] };
+const fmtMin = (m) => (m > 0 ? (m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`) : '—');
+function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.remove('hidden'); setTimeout(() => t.classList.add('hidden'), 3500); }
+let lastSnap = 0;
+async function load() {
+  const r = await fetch(base + '/state');
+  if (!r.ok) { document.body.innerHTML = '<main><div class="card">Link không còn hiệu lực.</div></main>'; return; }
+  const d = await r.json(), p = d.status || {};
+  $('#nm').textContent = d.name;
+  let [txt, col] = ST[p.state] || [p.state || '—', '#8a94a6'];
+  if (!d.online) [txt, col] = ['OFFLINE', '#ef4444'];
+  $('#chip').textContent = txt; $('#chip').style.color = col;
+  $('#task').textContent = p.task || '(chưa có lệnh in)';
+  $('#pct').textContent = (p.pct || 0) + '%';
+  $('#arc').style.strokeDashoffset = 326.7 * (1 - (p.pct || 0) / 100);
+  $('#remain').textContent = fmtMin(p.remain);
+  $('#eta').textContent = p.state === 'RUNNING' && p.remain > 0 ? new Date(Date.now() + p.remain * 60e3).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : '—';
+  $('#layer').textContent = p.layers ? `${p.layer} / ${p.layers}` : '—';
+  $('#noz').textContent = p.noz !== undefined ? `${Math.round(p.noz)}° / ${p.nozT}°` : '—';
+  $('#bed').textContent = p.bed !== undefined ? `${Math.round(p.bed)}° / ${p.bedT}°` : '—';
+  $('#cham').textContent = p.cham !== undefined ? `${p.cham}°` : '—';
+  $('#probs').innerHTML = (p.problems || []).map((x) => `<div class="prob">⚠ <b>${esc(x.module)}</b>${x.vi ? ' — ' + esc(x.vi) : ''}<i>${esc(x.en)}</i></div>`).join('');
+  if (d.snapshot && d.snapshot.at !== lastSnap) {
+    lastSnap = d.snapshot.at;
+    $('#camImg').src = base + '/snapshot.jpg?t=' + lastSnap;
+    $('#camMsg').textContent = '';
+    $('#camTime').textContent = new Date(lastSnap).toLocaleTimeString('vi-VN');
+  }
+}
+$('#snap').onclick = async () => {
+  $('#snap').disabled = true; $('.camBox').classList.add('busy');
+  try {
+    const r = await fetch(base + '/snap', { method: 'POST' });
+    const j = await r.json();
+    if (!r.ok) toast('⚠ ' + j.error); else await load();
+  } finally { $('#snap').disabled = false; $('.camBox').classList.remove('busy'); }
+};
+$('#camImg').onclick = () => window.open($('#camImg').src, '_blank');
+load();
+setInterval(load, 10000);
+</script>
+</body>
+</html>

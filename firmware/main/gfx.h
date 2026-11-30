@@ -17,3 +17,5 @@ int gfx_text_width(const font_t *f, const char *s);
 void gfx_text(int x, int y, int w, int h, const char *s, const font_t *f, uint16_t fg, uint16_t bg, int align);
 void gfx_bar(int x, int y, int w, int h, int permille, uint16_t fg, uint16_t bg);
 uint16_t gfx_parse_hex(const char *rrggbb);
+// Draw big-endian RGB565 pixels (as sent to the panel)
+void gfx_bitmap(int x, int y, int w, int h, const uint8_t *be);

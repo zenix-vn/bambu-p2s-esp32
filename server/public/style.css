@@ -47,6 +47,20 @@ main{padding:12px 12px calc(84px + env(safe-area-inset-bottom));max-width:640px;
 .camBox img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;cursor:zoom-in}
 .camBox img[src=""]{display:none}
 .camBox.busy::after{content:"Đang chụp…";position:absolute;right:8px;top:8px;background:#000a;padding:3px 8px;border-radius:8px;font-size:12px}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;background:#3a2a10;color:#fde68a;margin-left:4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid2 .card{margin-bottom:12px}
+.stat2 .big{font-size:22px;font-weight:800;margin:4px 0}.stat2 .sub{font-size:12px;color:var(--muted);line-height:1.6}
+.chart{display:flex;align-items:flex-end;gap:10px;height:150px;padding:18px 4px 0;border-bottom:1px solid #2a3654;margin-top:8px}
+.chart .col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;position:relative;cursor:default}
+.chart .bar{width:60%;max-width:34px;background:#0ea5e9;border-radius:4px 4px 0 0;min-height:2px}
+.chart .val{font-size:12px;color:var(--text);margin-bottom:4px}
+.chart .lab{position:absolute;bottom:-20px;font-size:11px;color:var(--muted)}
+.chart .col .tip{display:none;position:absolute;bottom:105%;background:#0b1020;border:1px solid #334155;border-radius:8px;padding:6px 8px;font-size:12px;white-space:nowrap;z-index:2}
+.chart .col:hover .tip,.chart .col:focus .tip{display:block}
+#chartTable table{width:100%;font-size:13px;border-collapse:collapse;margin-top:10px}#chartTable td,#chartTable th{padding:5px;border-bottom:1px solid var(--line);text-align:right}#chartTable td:first-child,#chartTable th:first-child{text-align:left}
+.res{font-size:12px;font-weight:700}.res.ok{color:var(--green)}.res.failed{color:var(--red)}
+.prob{background:#2a1a10;border:1px solid #6b3a12;border-radius:10px;padding:8px 10px;margin-top:8px;font-size:13px}
+.prob b{color:#fdba74}.prob i{color:var(--muted);display:block;margin-top:3px}.prob code{font-size:11px;color:var(--muted)}
 .steps{padding-left:18px;line-height:1.6;margin:8px 0}.steps code{background:#0e1527;padding:1px 5px;border-radius:5px}
 details{margin:10px 0}summary{cursor:pointer;color:var(--muted)}
 nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:rgba(14,21,39,.96);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}

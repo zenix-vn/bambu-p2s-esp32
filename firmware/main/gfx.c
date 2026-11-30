@@ -189,6 +189,19 @@ void gfx_text(int x, int y, int w, int h, const char *s, const font_t *f, uint16
     xSemaphoreGive(s_lock);
 }
 
+void gfx_bitmap(int x, int y, int w, int h, const uint8_t *be)
+{
+    if (w <= 0 || h <= 0 || w > LCD_W) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int rows = BAND_PIXELS / w;
+    for (int yy = 0; yy < h; yy += rows) {
+        int r = (h - yy) < rows ? (h - yy) : rows;
+        memcpy(s_band, be + (size_t)yy * w * 2, (size_t)r * w * 2);
+        blit(x, y + yy, w, r);
+    }
+    xSemaphoreGive(s_lock);
+}
+
 uint16_t gfx_parse_hex(const char *s)
 {
     if (!s || strlen(s) < 6) return RGB(60, 60, 60);

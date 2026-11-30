@@ -66,6 +66,7 @@ typedef struct {
     char gcode_file[96];
     int print_error;
     int hms_count;
+    uint32_t hms_attr[6], hms_code[6];  // first HMS entries (attr/code)
     int wifi_dbm;
     int stage;
     int stg_cur;
@@ -73,6 +74,7 @@ typedef struct {
     bool sdcard;
     int ams_count;
     int ams_humidity[4];
+    int ams_hum_raw[4];   // relative humidity in %
     float ams_temp[4];
     int tray_now;
     tray_t tray[MAX_TRAYS];
@@ -117,6 +119,8 @@ void jobs_cloud_disconnected(void);
 // ---------------- ui (ui.c / gfx.c) ----------------
 void ui_start(void);
 void ui_toast(const char *msg);
+void ui_thumb_rows(int y, int rows, const uint8_t *rgb565be);  // 64x64 preview of the current print
+void ui_thumb_none(void);
 
 // ---------------- local web (webui.c) ----------------
 void webui_start(void);

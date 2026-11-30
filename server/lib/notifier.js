@@ -11,8 +11,11 @@ const clock = (t) => new Date(t).toLocaleTimeString('vi-VN', { hour: '2-digit', 
 const hex = (n) => '0x' + (+n >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
 class Notifier {
-  constructor(tg, { stateFile, thumbFor, baseUrl, log, liveShot }) {
+  constructor(tg, { stateFile, thumbFor, baseUrl, log, liveShot, describe, settings }) {
     this.liveShot = liveShot;
+    this.describe = describe || (() => []);
+    this.settings = settings || {};
+    this.lastHumAlert = {};
     this.tg = tg;
     this.thumbFor = thumbFor;
     this.baseUrl = baseUrl;
@@ -42,6 +45,12 @@ class Notifier {
     if (p.remain > 0 && (p.state === 'RUNNING' || p.state === 'PAUSE')) lines.push(`⏳ Còn ${fmtMin(p.remain)} · xong lúc ~${clock(Date.now() + p.remain * 60e3)}`);
     lines.push(`🌡 Đầu phun ${Math.round(p.noz)}/${p.nozT}° · bàn ${Math.round(p.bed)}/${p.bedT}° · buồng ${p.cham}°`);
     return lines.join('\n');
+  }
+
+  problems(p) {
+    const list = this.describe(p);
+    if (!list.length) return '';
+    return '\n' + list.slice(0, 4).map((x) => `⚠ ${x.vi ? esc(x.vi) + '\n   ' : ''}<i>${esc(x.en || 'không có mô tả')}</i> <code>${x.code}</code>`).join('\n');
   }
 
   plateOf(p) {
@@ -93,8 +102,7 @@ class Notifier {
       } else if (s === 'RUNNING' && ps === 'PAUSE') {
         this.send('resume', '▶ Tiếp tục in', this.summary(p), false, p);
       } else if (s === 'PAUSE') {
-        const why = p.err ? `\n⚠ Mã lỗi ${hex(p.err)} (có thể hết nhựa / kẹt nhựa — xem màn hình máy in)` : '';
-        this.send('pause', '⏸ Máy in đã tạm dừng', this.summary(p) + why, 'live', p);
+        this.send('pause', '⏸ Máy in đã tạm dừng', this.summary(p) + (this.problems(p) || (p.err ? `\n⚠ Mã lỗi ${hex(p.err)}` : '')), 'live', p);
       } else if (s === 'FINISH' && ['RUNNING', 'PAUSE', 'PREPARE'].includes(ps)) {
         const dur = this.persist.startAt && this.persist.task === p.task ? Math.round((Date.now() - this.persist.startAt) / 60e3) : 0;
         const body = (p.task ? `📄 ${esc(p.task)}\n` : '') + (dur ? `⏱ Thời gian in: ${fmtMin(dur)}\n` : '') + '🧹 Nhớ lấy vật in ra khỏi bàn trước khi in tiếp.';
@@ -102,7 +110,7 @@ class Notifier {
         this.persist = {};
         this.savePersist();
       } else if (s === 'FAILED') {
-        const why = p.err ? `\n⚠ Mã lỗi ${hex(p.err)}` : '\n(Lệnh in bị dừng hoặc gặp lỗi)';
+        const why = this.problems(p) || (p.err ? `\n⚠ Mã lỗi ${hex(p.err)}` : '\n(Lệnh in bị dừng hoặc gặp lỗi)');
         this.send('failed', '❌ In thất bại / đã dừng', this.summary(p) + why, 'live', p);
         this.persist = {};
         this.savePersist();
@@ -111,8 +119,16 @@ class Notifier {
     // new HMS warnings while printing (throttled)
     if ((p.hms || 0) > prev.hms && s !== 'PAUSE' && s !== 'FAILED' && Date.now() - this.lastHmsAlert > 5 * 60e3) {
       this.lastHmsAlert = Date.now();
-      this.send('hms', '⚠ Cảnh báo HMS mới', `Máy in báo ${p.hms} cảnh báo${p.err ? `, mã lỗi ${hex(p.err)}` : ''}. Xem chi tiết trên màn hình máy in.\n` + this.summary(p), false, p);
+      this.send('hms', '⚠ Cảnh báo HMS mới', `Máy in báo ${p.hms} cảnh báo.${this.problems(p)}\n` + this.summary(p), false, p);
     }
+    // humid AMS (firmware >= 1.3 reports the raw % as "hr"), at most every 12 h per AMS
+    const lim = +this.settings.amsHumidityAlert || 0;
+    if (lim > 0) (p.ams || []).forEach((a, i) => {
+      if (a.hr >= lim && Date.now() - (this.lastHumAlert[i] || 0) > 12 * 3600e3) {
+        this.lastHumAlert[i] = Date.now();
+        this.send('humidity', `💧 AMS ${i + 1} đang ẩm (${a.hr}%)`, `Độ ẩm trong AMS ${i + 1} là ${a.hr}% (ngưỡng ${lim}%). Nên sấy nhựa hoặc thay gói hút ẩm.`);
+      }
+    });
   }
 
   onDevice(online) {
@@ -145,7 +161,7 @@ class Notifier {
     if (!p) return 'Chưa có dữ liệu từ máy in.';
     if (p.paused) return '📥 ESP32 đang chép file vào máy in, trạng thái tạm ngừng cập nhật.';
     if (!p.online) return '📡 ESP32 online nhưng chưa kết nối được máy in.';
-    return `<b>${STATE_VN[p.state] || esc(p.state)}</b>\n${this.summary(p)}${p.hms ? `\n⚠ ${p.hms} cảnh báo HMS` : ''}`;
+    return `<b>${STATE_VN[p.state] || esc(p.state)}</b>\n${this.summary(p)}${this.problems(p)}`;
   }
 }
 

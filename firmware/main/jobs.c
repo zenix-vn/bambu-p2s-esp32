@@ -11,6 +11,7 @@
 #include "ftps.h"
 #include "rtsp.h"
 #include "esp_ota_ops.h"
+#include "mbedtls/base64.h"
 #include "cJSON.h"
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
@@ -476,6 +477,20 @@ bool jobs_submit_json(const char *json, int len)
     } else if (!strcmp(t, "status_req")) {
         g_ps.seq++;
         printer_publish("{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\"}}");
+    } else if (!strcmp(t, "thumb")) {
+        if (cJSON_GetObjectItem(r, "none")) ui_thumb_none();
+        else {
+            const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(r, "d"));
+            int y = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "y"));
+            int rows = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "rows"));
+            if (d && rows > 0 && rows <= 16 && y >= 0 && y + rows <= 64) {
+                uint8_t *px = malloc(rows * 128);
+                size_t olen = 0;
+                if (px && mbedtls_base64_decode(px, rows * 128, &olen, (const unsigned char *)d, strlen(d)) == 0 && olen == (size_t)rows * 128)
+                    ui_thumb_rows(y, rows, px);
+                free(px);
+            }
+        }
     } else if (!strcmp(t, "toast")) {
         const char *m = cJSON_GetStringValue(cJSON_GetObjectItem(r, "msg"));
         if (m) ui_toast(m);

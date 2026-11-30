@@ -78,6 +78,42 @@
         </div>
         <div class="fans muted" id="fans"></div>
       </div>
+
+      <div class="card">
+        <details id="advCtl"><summary><b>Điều khiển nâng cao</b> <span class="small muted">(khi máy không in)</span></summary>
+          <div class="small muted" style="margin:8px 0">Làm nóng trước</div>
+          <div class="row gap">
+            <button class="btn small" data-pre="55,0">Bàn 55° (PLA)</button>
+            <button class="btn small" data-pre="70,0">Bàn 70° (PETG)</button>
+            <button class="btn small" data-pre="90,0">Bàn 90° (ABS/ASA)</button>
+            <button class="btn small" id="btnCool">❄ Tắt nhiệt</button>
+            <button class="btn small" id="btnHome">⌂ Về gốc (G28)</button>
+          </div>
+          <div class="small muted" style="margin:12px 0 4px">Nạp / rút nhựa</div>
+          <div class="row gap"><select id="loadTray" class="sel"></select><button class="btn small" id="btnLoad">⬇ Nạp</button><button class="btn small" id="btnUnload">⬆ Rút nhựa</button></div>
+          <div class="small muted" style="margin:12px 0 4px">Sấy nhựa AMS <span class="tag">thử nghiệm</span></div>
+          <div class="row gap">
+            <select id="dryTemp" class="sel"><option value="45">45° PLA</option><option value="55" selected>55° PETG/TPU</option><option value="65">65° ABS/ASA/PA</option></select>
+            <select id="dryHours" class="sel"><option>4</option><option selected>6</option><option>8</option><option>12</option></select><span class="small muted">giờ</span>
+            <button class="btn small" id="btnDry">🔥 Bắt đầu sấy</button><button class="btn small" id="btnDryStop">Dừng sấy</button>
+          </div>
+          <p class="small muted">Theo báo cáo cộng đồng, P2S có thể từ chối lệnh sấy gửi qua mạng LAN; phản hồi của máy in sẽ hiện ở tab Nhật ký.</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- HISTORY -->
+    <section id="tab-history" class="tab hidden">
+      <div class="grid2" id="statCards"></div>
+      <div class="card">
+        <div class="row between"><b>Số lần in 6 tháng gần đây</b><button class="btn small" id="btnChartTable">Bảng</button></div>
+        <div id="chart" class="chart"></div>
+        <div id="chartTable" class="hidden"></div>
+      </div>
+      <div class="card">
+        <b>Lịch sử in</b>
+        <div id="histList" class="list"></div>
+      </div>
     </section>
 
     <!-- PRINT A NEW FILE -->
@@ -92,6 +128,12 @@
         <div id="upProg" class="prog hidden"><div></div><span></span></div>
       </div>
       <div id="jobsBox"></div>
+      <div class="card" id="queueCard">
+        <div class="row between"><b>Hàng đợi in</b><label class="small muted row" style="gap:6px"><input type="checkbox" id="qPaused" style="width:auto;margin:0"> Tạm dừng</label></div>
+        <p class="small muted">In xong file này, máy sẽ chờ bạn xác nhận <b>đã dọn bàn</b> (trên web hoặc nút trong Telegram) rồi mới in file kế tiếp.</p>
+        <div id="qWait" class="hidden"><button class="btn primary" id="btnQGo" style="width:100%">✅ Đã dọn bàn — in file kế tiếp</button></div>
+        <div id="queueList" class="list"></div>
+      </div>
       <div class="card">
         <b>File đã tải lên server</b>
         <div id="serverFiles" class="list"></div>
@@ -116,6 +158,18 @@
         <b>Thiết bị</b>
         <div id="devInfo" class="small kv"></div>
         <div class="row gap"><button class="btn" id="btnRefresh">↻ Đồng bộ trạng thái</button><button class="btn" id="btnReboot">⟲ Khởi động lại ESP32</button></div>
+      </div>
+      <div class="card">
+        <b>Cài đặt</b>
+        <div class="opt"><span>Giá nhựa (đ/kg) — để tính chi phí</span><input id="sPrice" type="number" step="10000" style="width:120px;margin:0"></div>
+        <div class="opt"><span>Tự tắt đèn sau khi in xong (phút, 0 = không)</span><input id="sLight" type="number" min="0" style="width:80px;margin:0"></div>
+        <div class="opt"><span>Báo AMS ẩm khi độ ẩm ≥ (%, 0 = tắt)</span><input id="sHum" type="number" min="0" max="100" style="width:80px;margin:0"></div>
+      </div>
+      <div class="card">
+        <b>Chia sẻ trạng thái (chỉ xem)</b>
+        <p class="small muted">Tạo link để người khác xem tiến độ và ảnh camera, không cần mật khẩu và không điều khiển được máy.</p>
+        <div class="row gap"><input id="shareName" placeholder="Tên link, vd: Gia đình" style="flex:1;margin:0"><button class="btn" id="btnShare">Tạo link</button></div>
+        <div id="shareList" class="list"></div>
       </div>
       <div class="card" id="fwCard">
         <div class="row between"><b>Firmware ESP32</b><span id="fwCur" class="small muted"></span></div>
@@ -155,6 +209,7 @@
     <button data-tab="status" class="on"><i>◉</i>Trạng thái</button>
     <button data-tab="print"><i>＋</i>In file mới</button>
     <button data-tab="sd"><i>▤</i>Thẻ nhớ</button>
+    <button data-tab="history"><i>◷</i>Lịch sử</button>
     <button data-tab="log"><i>☰</i>Nhật ký</button>
   </nav>
 </div>
