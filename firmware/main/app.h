@@ -35,6 +35,8 @@ typedef struct {
     bool ap_mode;
     char ip[16];
     int rssi;
+    char ap_ssid[33];   // config access point name
+    bool time_ok;       // SNTP synchronised
 } net_state_t;
 extern net_state_t g_net;
 void wifi_start(bool force_ap);
@@ -62,7 +64,7 @@ typedef struct {
     float nozzle, nozzle_target, bed, bed_target, chamber;
     int spd_lvl;
     int fan_part, fan_aux, fan_chamber;  // percent
-    char subtask[96];
+    char subtask[128];
     char gcode_file[96];
     int print_error;
     int hms_count;
@@ -118,9 +120,14 @@ void jobs_cloud_disconnected(void);
 
 // ---------------- ui (ui.c / gfx.c) ----------------
 void ui_start(void);
+void ui_debug(int screen_override);  // -1 = normal, >=0 force a screen; also forces a full redraw
 void ui_toast(const char *msg);
 void ui_thumb_rows(int y, int rows, const uint8_t *rgb565be);  // 64x64 preview of the current print
 void ui_thumb_none(void);
+
+// problem text pushed by the server (HMS / error, already translated)
+typedef struct { char title[48]; char text[160]; uint8_t level; uint32_t ms; } alert_t;  // level 0 = none, 1 = warning, 2 = error
+extern alert_t g_alert;
 
 // ---------------- local web (webui.c) ----------------
 void webui_start(void);

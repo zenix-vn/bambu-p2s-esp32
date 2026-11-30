@@ -71,12 +71,15 @@ class Telegram {
   }
 
   // event = key in cfg.events (or null to always send)
-  async notify(event, html, photoPath) {
+  async notify(event, html, photoPath, buttons) {
     if (!this.ready() || !this.cfg.enabled) return false;
     if (event && !this.cfg.events[event]) return false;
     try {
-      if (photoPath && fs.existsSync(photoPath)) await this.sendPhoto(html, photoPath);
-      else await this.send(html);
+      if (photoPath && fs.existsSync(photoPath) && html.length <= 1000) await this.sendPhoto(html, photoPath, this.cfg.chatId, buttons);
+      else {
+        if (photoPath && fs.existsSync(photoPath)) await this.sendPhoto('', photoPath).catch(() => {});
+        await this.send(html, this.cfg.chatId, buttons);
+      }
       return true;
     } catch (e) {
       console.error('telegram notify failed:', e.message);
@@ -84,8 +87,10 @@ class Telegram {
     }
   }
 
-  send(html, chatId = this.cfg.chatId) {
-    return this.call('sendMessage', { chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true });
+  send(html, chatId = this.cfg.chatId, buttons) {
+    const p = { chat_id: chatId, text: html, parse_mode: 'HTML', link_preview_options: { is_disabled: true } };
+    if (buttons) p.reply_markup = { inline_keyboard: buttons };
+    return this.call('sendMessage', p);
   }
 
   // buttons: [[{ text, callback_data }]]
@@ -95,11 +100,11 @@ class Telegram {
       reply_markup: { inline_keyboard: buttons } });
   }
 
-  async sendPhoto(html, file, chatId = this.cfg.chatId) {
+  async sendPhoto(html, file, chatId = this.cfg.chatId, buttons) {
     const fd = new FormData();
     fd.append('chat_id', chatId);
-    fd.append('caption', html);
-    fd.append('parse_mode', 'HTML');
+    if (html) { fd.append('caption', html); fd.append('parse_mode', 'HTML'); }
+    if (buttons) fd.append('reply_markup', JSON.stringify({ inline_keyboard: buttons }));
     const jpg = /\.jpe?g$/i.test(file);
     fd.append('photo', new Blob([fs.readFileSync(file)], { type: jpg ? 'image/jpeg' : 'image/png' }), jpg ? 'camera.jpg' : 'plate.png');
     const r = await fetch(`https://api.telegram.org/bot${this.cfg.token}/sendPhoto`, { method: 'POST', body: fd, signal: AbortSignal.timeout(30000) });
@@ -126,8 +131,18 @@ class Telegram {
     }
   }
 
+  // command menu shown next to the message box in Telegram
+  setCommands() {
+    if (!this.cfg.token) return;
+    this.call('setMyCommands', { commands: [
+      { command: 'status', description: 'Trạng thái máy in' },
+      { command: 'anh', description: 'Chụp ảnh camera' },
+    ] }).catch(() => {});
+  }
+
   startPolling(force = false) {
     if (!this.cfg.token) return;
+    if (!this.commandsSet) { this.commandsSet = true; this.setCommands(); }
     if (this.polling && !force) return;
     const gen = ++this.pollGen;
     this.polling = true;

@@ -68,6 +68,36 @@ Mỗi ảnh mất 3–8 giây. (Cổng 6000 trên P2S không phải luồng JPEG
 2. Web app → **Nhật ký → Firmware ESP32** → tải lên `firmware/.pio/build/p2s_bridge/firmware.bin` → **Cập nhật ESP32**.
 3. Nếu bản mới không kết nối được server trong 5 phút, ESP32 tự quay về bản cũ (rollback).
 
+## App Android (`android/`)
+
+Kotlin + Jetpack Compose (Material 3), dùng chung API với web app. Trạng thái trực tiếp qua WebSocket,
+camera, điều khiển (có xác nhận), in từ 3 nguồn (điện thoại / server / bộ nhớ máy in, có thumbnail),
+hàng đợi, lịch sử, slice trên server. Mở file `.3mf/.stl` chia sẻ từ app khác (Zalo, Drive…) để tải lên.
+
+```powershell
+cd android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+./gradlew assembleRelease        # -> app/build/outputs/apk/release/app-release.apk (~1.6 MB)
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+## Slice trên server (`server/slicer/`)
+
+Container `p2s-slicer` chạy Bambu Studio CLI (bản Linux chính hãng, profile P2S có sẵn) với API HTTP nhỏ
+(`slicer.py`), chỉ server P2S Bridge gọi được (không mở cổng ra ngoài), giới hạn 4 GB RAM / 2 CPU.
+Tải `.stl/.obj/.step` (hoặc `.3mf` chưa slice) lên → chọn chất lượng, loại nhựa, support → ra file
+`.gcode.3mf` để in/thêm hàng đợi. Bambu Studio không vẽ được thumbnail khi không có màn hình, nên server tự
+vẽ ảnh xem trước từ STL (`lib/stlthumb.js`).
+
+## Giao diện màn hình ESP32
+
+Font Inter (OFL) + bộ icon dựng từ `server/public/icons.svg` (cùng bộ với web và app), sinh bằng
+`tools/gen_fonts.py`. Các màn: đang in (vòng tiến độ, thumbnail, giờ xong), rảnh (đồng hồ), hoàn tất/lỗi,
+đang chép file, mất WiFi/máy in, cài đặt (QR vào WiFi), thông tin (QR mở web). Nút BOOT: nhấn = thông tin,
+giữ 5 giây = cài đặt.
+Gỡ lỗi giao diện: `http://<ip-esp32>/api/mirror?on=1[&screen=N]` gửi mọi lần vẽ ra cổng USB; script
+dựng lại thành ảnh PNG đúng như màn hình.
+
 ## Tự gạt sản phẩm khi in xong (harvest) — dùng cho hàng đợi in
 
 Khi bật, server chèn vào cuối G-code của mỗi file trong hàng đợi (ngay trước `M18`) một đoạn:

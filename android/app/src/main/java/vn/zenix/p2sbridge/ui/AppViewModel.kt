@@ -146,6 +146,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val j = Parse.job(m.getJSONObject("job"))
                 _ui.update { s -> s.copy(jobs = listOf(j) + s.jobs.filter { it.id != j.id }) }
                 if (j.status == "done" && j.phase.isNotEmpty()) toast("${j.title}: ${j.phase}")
+                // sliced on the server: open the new file right away
+                if (j.type == "slice" && j.status == "done" && j.resultFileId.isNotEmpty()) viewModelScope.launch {
+                    repeat(10) { _ui.value.files.find { it.id == j.resultFileId }?.let { openFile.value = it; return@launch }; delay(300) }
+                }
                 if (j.status == "error") toast("${j.title} lỗi: ${j.err}")
             }
             "log" -> _ui.update { s -> s.copy(logs = (s.logs + Parse.log(m.getJSONObject("line"))).takeLast(200)) }
@@ -186,7 +190,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun upload(uri: Uri) {
         if (_ui.value.upload != null) return toast("Đang tải một file khác")
         val name = api.fileInfo(uri).first
-        if (!name.lowercase().endsWith(".3mf")) return toast("Chỉ hỗ trợ file .3mf (đã slice)")
+        if (!Regex("\\.(3mf|stl|obj|step|stp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)) return toast("Hỗ trợ file .3mf, .stl, .obj, .step")
         _ui.update { it.copy(upload = 0f, uploadName = name) }
         launchSafe {
             try {
@@ -206,6 +210,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = api.post("/api/queue", JSONObject().put("fileId", f.id).put("plate", plate).put("options", o.json()))
         _ui.update { it.copy(queue = Parse.queue(q)) }
         toast("Đã thêm vào hàng đợi")
+    }
+
+    suspend fun slicerProfiles(nozzle: String): SlicerProfiles {
+        val j = api.get("/api/slicer/profiles?nozzle=" + Uri.encode(nozzle))
+        fun list(k: String) = j.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        return SlicerProfiles(list("processes"), list("filaments"))
+    }
+
+    fun slice(f: ServerFile, nozzle: String, process: String, filament: String, support: Boolean, project: Boolean) = launchSafe {
+        api.post("/api/files/${f.id}/slice", JSONObject().put("nozzle", nozzle).put("process", process).put("filament", filament)
+            .put("support", support).put("project", project))
+        toast("Đang slice trên server…")
     }
 
     fun deleteServerFile(f: ServerFile) = launchSafe { api.delete("/api/files/${f.id}") }

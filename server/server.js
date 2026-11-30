@@ -15,6 +15,7 @@ const { Hms } = require('./lib/hms');
 const { History } = require('./lib/history');
 const harvest = require('./lib/harvest');
 const { PrinterMeta } = require('./lib/printermeta');
+const { stlToPng } = require('./lib/stlthumb');
 
 // ---------------------------------------------------------------- config
 const PORT = +process.env.PORT || 8460;
@@ -24,6 +25,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const DEVICE_TOKEN = process.env.DEVICE_TOKEN || '';
 const MAX_UPLOAD = (+process.env.MAX_UPLOAD_MB || 300) * 1024 * 1024;
 const PUBLIC_URL = process.env.PUBLIC_URL || 'https://bambu.zenix.vn';
+const SLICER_URL = process.env.SLICER_URL || '';
 if (!ADMIN_PASSWORD || !DEVICE_TOKEN) {
   console.error('ADMIN_PASSWORD và DEVICE_TOKEN là bắt buộc (biến môi trường).');
   process.exit(1);
@@ -160,25 +162,44 @@ function takeSnapshot(maxAgeMs = 0) {
 }
 
 // ---------------------------------------------------------------- telegram notifications
+const normTask = (n) => String(n || '').normalize('NFC').replace(/(\.gcode)?\.3mf$/i, '').trim().toLowerCase();
+// metadata of a .3mf on the printer whose file name matches the task name
+// the task name from the printer may be cut short (firmware keeps ~95 bytes): accept a prefix match
+const sameTask = (a, b) => a === b || (Math.min(a.length, b.length) >= 12 && (a.startsWith(b) || b.startsWith(a)));
+function printerMetaForTask(task) {
+  if (!task || typeof pmeta === 'undefined') return null;
+  const t = normTask(task);
+  for (const [p, m] of Object.entries(pmeta.map)) {
+    if (!m.ok) continue;
+    const n = normTask(p.slice(p.lastIndexOf('/') + 1));
+    if (sameTask(n, t)) return m;
+  }
+  return null;
+}
 function thumbFor(task, plate) {
   if (!task) return null;
-  const norm = (n) => String(n).normalize('NFC').replace(/(\.gcode)?\.3mf$/i, '').trim().toLowerCase();
-  const f = listFiles().find((x) => norm(x.name) === norm(task) || norm(x.name).endsWith(norm(task)));
-  if (!f || !f.thumbs || !f.thumbs.length) return null;
-  const i = f.thumbs.includes(plate) ? plate : f.thumbs[0];
-  return path.join(FILES_DIR, `${f.id}_p${i}.png`);
+  const f = listFiles().find((x) => sameTask(normTask(x.name), normTask(task)));
+  if (f && f.thumbs && f.thumbs.length) return path.join(FILES_DIR, `${f.id}_p${f.thumbs.includes(plate) ? plate : f.thumbs[0]}.png`);
+  const m = printerMetaForTask(task);
+  if (m && m.thumbs && m.thumbs.length) return pmeta.thumbFile(m, m.thumbs.includes(plate) ? plate : m.thumbs[0]);
+  return null;
+}
+function planFor(task, plate) {
+  const f = listFiles().find((x) => sameTask(normTask(x.name), normTask(task)));
+  const plates = (f && f.plates) || (printerMetaForTask(task) || {}).plates || [];
+  return plates.find((p) => p.index === plate) || plates[0] || null;
 }
 const tg = new Telegram(path.join(DATA_DIR, 'telegram.json'), async (cmd) => {
   if (cmd === '/anh' || cmd === '/photo' || cmd === '/cam') {
     await tg.send('📷 Đang chụp ảnh…');
     await takeSnapshot(5000);
-    await tg.sendPhoto(notifier.statusText(state.status, state.device), SNAP_FILE);
+    await tg.sendPhoto(notifier.statusText(state.status, state.device).slice(0, 1000), SNAP_FILE, tg.cfg.chatId, notifier.buttons(false));
   } else if (cmd === '/status' || cmd === '/trangthai') {
     const p = state.status;
     const photo = p && p.task ? thumbFor(p.task, notifier.plateOf(p)) : null;
-    const html = notifier.statusText(p, state.device) + `
-<a href="${PUBLIC_URL}">Mở P2S Bridge</a>`;
-    if (photo) await tg.sendPhoto(html, photo); else await tg.send(html);
+    const html = notifier.statusText(p, state.device);
+    if (photo && html.length <= 1000) await tg.sendPhoto(html, photo, tg.cfg.chatId, notifier.buttons());
+    else await tg.send(html, tg.cfg.chatId, notifier.buttons());
   } else {
     await tg.send(`<b>P2S Bridge</b>
 /status — trạng thái máy in hiện tại
@@ -187,7 +208,7 @@ const tg = new Telegram(path.join(DATA_DIR, 'telegram.json'), async (cmd) => {
 Thông báo tự động: bắt đầu in, in xong, in lỗi, tạm dừng, cảnh báo HMS, mất kết nối, chép file.`);
   }
 });
-const notifier = new Notifier(tg, { stateFile: path.join(DATA_DIR, 'notify-state.json'), thumbFor, baseUrl: PUBLIC_URL, log: (t) => log(t),
+const notifier = new Notifier(tg, { stateFile: path.join(DATA_DIR, 'notify-state.json'), thumbFor, metaFor: (t, pl) => planFor(t, pl), baseUrl: PUBLIC_URL, log: (t) => log(t),
   liveShot: () => takeSnapshot(10000).then(() => SNAP_FILE), describe: (p) => (p && p.problems) || [], settings });
 
 // ---------------------------------------------------------------- HMS, history, queue, shares
@@ -318,6 +339,19 @@ function queueGo() {
 }
 function escHtml(s) { return String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
 tg.onCallback = async (data) => {
+  if (data === 'snap') {
+    await takeSnapshot(5000);
+    await tg.sendPhoto(notifier.statusText(state.status, state.device).slice(0, 1000), SNAP_FILE, tg.cfg.chatId, notifier.buttons(false));
+    return '';
+  }
+  if (data === 'status') {
+    const p = state.status;
+    const photo = p && p.task ? thumbFor(p.task, notifier.plateOf(p)) : null;
+    const html = notifier.statusText(p, state.device);
+    if (photo && html.length <= 1000) await tg.sendPhoto(html, photo, tg.cfg.chatId, notifier.buttons());
+    else await tg.send(html, tg.cfg.chatId, notifier.buttons());
+    return '';
+  }
   if (data === 'queue_go') { const j = queueGo(); return `Đang chép & in: ${j.printerName}`; }
   if (data === 'queue_pause') { state.queue.paused = true; state.queue.waitingClear = false; state.queue.autoAt = 0; saveQueue(); return 'Đã tạm dừng hàng đợi'; }
   if (data === 'queue_now') { if (!state.queue.autoAt) return 'Không có lệnh nào đang chờ'; state.queue.autoAt = now(); queueTick(state.status); return 'Bắt đầu in tiếp'; }
@@ -336,7 +370,7 @@ const thumbCache = new Map();
 function pngToRgb565(file) {
   if (thumbCache.has(file)) return Promise.resolve(thumbCache.get(file));
   return new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-f', 'lavfi', '-i', 'color=c=0x0A0E1C:s=64x64',
+    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-f', 'lavfi', '-i', 'color=c=0x090C14:s=64x64',
       '-filter_complex', '[0]scale=64:64:force_original_aspect_ratio=decrease[fg];[1][fg]overlay=(W-w)/2:(H-h)/2:format=auto,format=rgb565be',
       '-frames:v', '1', '-f', 'rawvideo', 'pipe:1']);
     const out = [];
@@ -488,7 +522,7 @@ async function refreshPrinterFiles(dir) {
 // ---------------------------------------------------------------- uploads (server side storage)
 function safeName(n) {
   let s = String(n || 'model.3mf').normalize('NFC').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
-  if (!/\.3mf$/i.test(s)) s += '.3mf';
+  if (!/\.(3mf|stl|obj|step|stp)$/i.test(s)) s += '.3mf';
   while (Buffer.byteLength(s) > 150) s = s.slice(0, -10) + '.gcode.3mf';
   return s;
 }
@@ -500,12 +534,15 @@ function listFiles() {
   return fs.readdirSync(FILES_DIR).filter((f) => f.endsWith('.json')).map((f) => fileMeta(f.slice(0, -5))).filter(Boolean)
     .sort((a, b) => b.uploadedAt - a.uploadedAt);
 }
+const MODEL_EXT = /\.(stl|obj|step|stp)$/i;
+const fileOnDisk = (meta) => path.join(FILES_DIR, meta.id + (meta.ext || '.3mf'));
 function removeFile(id) {
   for (const f of fs.readdirSync(FILES_DIR)) if (f.startsWith(id + '.') || f.startsWith(id + '_')) fs.unlinkSync(path.join(FILES_DIR, f));
 }
 
 // Copy a stored .3mf into the printer (optionally print right after). Returns the job.
 function startCopy(meta, { print, plate, options, printerName, filePath, size } = {}) {
+  if (meta.kind === 'model') throw new Error('File mô hình cần được slice trước khi in');
   if (!state.device.online) throw new Error('ESP32 đang offline');
   if (uploadBusy()) throw new Error('Đang có file khác được chép, hãy đợi');
   const name = safeName(printerName || meta.name);
@@ -522,7 +559,7 @@ function startCopy(meta, { print, plate, options, printerName, filePath, size } 
 // Stream one stored file to the device (started by "pull").
 // Credit based: never more than `win` bytes beyond what the device has confirmed ("prog").
 function streamToDevice(job, win) {
-  const file = job.filePath || path.join(FILES_DIR, job.fileId + '.3mf');
+  const file = job.filePath || fileOnDisk(fileMeta(job.fileId) || { id: job.fileId });
   const ws = deviceWs;
   const fd = fs.openSync(file, 'r');
   const t0 = now();
@@ -831,13 +868,21 @@ async function api(req, res, u, p) {
       ws.on('error', reject);
       req.on('error', reject);
     }).catch((e) => { try { fs.unlinkSync(tmp); } catch {} throw e; });
-    const file = path.join(FILES_DIR, id + '.3mf');
+    const ext = (name.match(MODEL_EXT) || ['.3mf'])[0].toLowerCase();
+    const file = path.join(FILES_DIR, id + ext);
     fs.renameSync(tmp, file);
     const size = fs.statSync(file).size;
-    let info = { plates: [], thumbs: {} }, parseError = '';
-    try { info = parse3mf(file); } catch (e) { parseError = e.message; }
-    for (const [i, buf] of Object.entries(info.thumbs)) fs.writeFileSync(path.join(FILES_DIR, `${id}_p${i}.png`), buf);
-    const meta = { id, name, size, uploadedAt: now(), plates: info.plates, thumbs: Object.keys(info.thumbs).map(Number), parseError };
+    let meta;
+    if (ext !== '.3mf') {
+      // a raw model: has to be sliced on the server before it can be printed
+      meta = { id, name, size, uploadedAt: now(), kind: 'model', ext, plates: [], thumbs: [], parseError: '' };
+      if (ext === '.stl') { try { await stlToPng(file, path.join(FILES_DIR, `${id}_p1.png`)); meta.thumbs = [1]; } catch (e) { log('Không vẽ được ảnh xem trước STL: ' + e.message, 'warn'); } }
+    } else {
+      let info = { plates: [], thumbs: {} }, parseError = '';
+      try { info = parse3mf(file); } catch (e) { parseError = e.message; }
+      for (const [i, buf] of Object.entries(info.thumbs)) fs.writeFileSync(path.join(FILES_DIR, `${id}_p${i}.png`), buf);
+      meta = { id, name, size, uploadedAt: now(), plates: info.plates, thumbs: Object.keys(info.thumbs).map(Number), parseError };
+    }
     fs.writeFileSync(path.join(FILES_DIR, id + '.json'), JSON.stringify(meta));
     log(`Đã tải lên server: ${name} (${(size / 1048576).toFixed(1)} MB)`);
     broadcast({ t: 'files_server', files: listFiles() });
@@ -1061,6 +1106,29 @@ async function api(req, res, u, p) {
     if (!qe || !qe.harvest || !qe.harvest.bbox) throw new Error('Không có dữ liệu cho file này');
     return send(res, 200, { gcode: harvest.buildHarvest({ model: 'P2S', maxZ: qe.harvest.maxZ, bbox: qe.harvest.bbox, m18: 1 }, settings.harvest) });
   }
+  // --- slicing on the server (Bambu Studio CLI in the p2s-slicer container)
+  if (p === '/api/slicer/profiles' && m === 'GET') {
+    if (!SLICER_URL) throw new Error('Chưa cấu hình dịch vụ slice');
+    const nz = u.searchParams.get('nozzle') || '0.4';
+    const key = 'nz' + nz;
+    if (!slicerProfiles[key] || now() - slicerProfiles[key].at > 3600e3) {
+      const r = await fetch(`${SLICER_URL}/profiles?nozzle=${encodeURIComponent(nz)}`, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) throw new Error('Dịch vụ slice không phản hồi');
+      slicerProfiles[key] = { at: now(), data: await r.json() };
+    }
+    return send(res, 200, slicerProfiles[key].data);
+  }
+  if ((mm = p.match(/^\/api\/files\/([0-9a-f]+)\/slice$/)) && m === 'POST') {
+    if (!SLICER_URL) throw new Error('Chưa cấu hình dịch vụ slice');
+    const meta = fileMeta(mm[1]);
+    if (!meta) throw new Error('Không tìm thấy file');
+    if (state.jobs.some((j) => j.type === 'slice' && j.status === 'running')) throw new Error('Đang slice một file khác');
+    const b = await readJson(req);
+    const job = newJob('slice', 'Slice: ' + meta.name, { fileId: meta.id, progress: { done: 0, size: 0 } });
+    updateJob(job, { status: 'running', phase: 'Đang slice trên server…' });
+    runSlice(job, meta, b).catch((e) => { updateJob(job, { status: 'error', err: e.message, phase: '' }); log(`Slice "${meta.name}" lỗi: ${e.message}`, 'error'); });
+    return send(res, 200, publicJob(job));
+  }
   if (p === '/api/hms' && m === 'GET') return send(res, 200, hms.describeStatus(state.status));
   if (p === '/api/telegram' && m === 'GET') return send(res, 200, tg.publicCfg());
   if (p === '/api/telegram' && m === 'POST') return send(res, 200, await tg.update(await readJson(req)));
@@ -1080,8 +1148,9 @@ Gõ /status để xem trạng thái.`);
     if (!tg.ready()) throw new Error('Cần nhập token và chat ID trước');
     const pst = state.status;
     const photo = pst && pst.task ? thumbFor(pst.task, notifier.plateOf(pst)) : null;
-    const html = '🔔 <b>Thông báo thử</b>\n' + notifier.statusText(pst, state.device);
-    if (photo) await tg.sendPhoto(html, photo); else await tg.send(html);
+    const html = '🔔 <i>Tin nhắn thử từ P2S Bridge</i>\n\n' + notifier.statusText(pst, state.device);
+    if (photo && html.length <= 1000) await tg.sendPhoto(html, photo, tg.cfg.chatId, notifier.buttons());
+    else await tg.send(html, tg.cfg.chatId, notifier.buttons());
     return send(res, 200, { ok: true });
   }
   // --- ESP32 firmware (OTA)
@@ -1112,6 +1181,53 @@ Gõ /status để xem trạng thái.`);
     return send(res, 200, { ok: true });
   }
   send(res, 404, { error: 'not found' });
+}
+
+// ---------------------------------------------------------------- server-side slicing
+const slicerProfiles = {};
+async function runSlice(job, meta, o) {
+  const t0 = now();
+  const q = new URLSearchParams({ name: meta.name, nozzle: String(o.nozzle || '0.4'), support: o.support ? '1' : '0' });
+  if (o.process) q.set('process', o.process);
+  if (o.filament) q.set('filament', o.filament);
+  if (o.project) q.set('project', '1');
+  const r = await fetch(`${SLICER_URL}/slice?${q}`, {
+    method: 'POST', body: fs.readFileSync(fileOnDisk(meta)), headers: { 'Content-Type': 'application/octet-stream' },
+    signal: AbortSignal.timeout(16 * 60e3),
+  });
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'slice lỗi ' + r.status); }
+  const out = Buffer.from(await r.arrayBuffer());
+  const id = uid();
+  const file = path.join(FILES_DIR, id + '.3mf');
+  fs.writeFileSync(file, out);
+  let info = { plates: [], thumbs: {} };
+  try { info = parse3mf(file); } catch (e) { throw new Error('File sau khi slice không đọc được: ' + e.message); }
+  // the CLI reports metres of filament only: estimate grams (1.75 mm filament, density per material)
+  const DENSITY = { PLA: 1.24, PETG: 1.27, ABS: 1.04, ASA: 1.07, TPU: 1.21, PC: 1.2, PA: 1.14 };
+  for (const pl of info.plates) {
+    let total = 0;
+    for (const f of pl.filaments || []) {
+      if (!f.used_g && f.used_m) f.used_g = Math.round(f.used_m * Math.PI * 0.0875 * 0.0875 * 100 * (DENSITY[String(f.type).toUpperCase().split(/[-\s]/)[0]] || 1.24) * 10) / 10;
+      total += f.used_g || 0;
+    }
+    if (!pl.weight && total) pl.weight = Math.round(total * 10) / 10;
+  }
+  // headless Bambu Studio writes no thumbnails: reuse the preview of the source
+  const thumbs = {};
+  for (const [i, buf] of Object.entries(info.thumbs)) thumbs[i] = buf;
+  if (!Object.keys(thumbs).length) for (const n of meta.thumbs || []) {
+    const f = path.join(FILES_DIR, `${meta.id}_p${n}.png`);
+    if (fs.existsSync(f)) thumbs[n] = fs.readFileSync(f);
+  }
+  for (const [i, buf] of Object.entries(thumbs)) fs.writeFileSync(path.join(FILES_DIR, `${id}_p${i}.png`), buf);
+  const name = safeName(meta.name.replace(/(\.gcode)?\.(3mf|stl|obj|step|stp)$/i, '') + '.gcode.3mf');
+  const nm = { id, name, size: out.length, uploadedAt: now(), plates: info.plates, thumbs: Object.keys(thumbs).map(Number), parseError: '', slicedFrom: meta.id,
+    sliceSettings: { nozzle: o.nozzle, process: o.process, filament: o.filament, support: !!o.support } };
+  fs.writeFileSync(path.join(FILES_DIR, id + '.json'), JSON.stringify(nm));
+  broadcast({ t: 'files_server', files: listFiles() });
+  const pl = info.plates.find((x) => x.sliced) || {};
+  updateJob(job, { status: 'done', phase: `Xong sau ${Math.round((now() - t0) / 1000)} giây` + (pl.prediction ? ` · in khoảng ${Math.round(pl.prediction / 60)} phút` : ''), resultFileId: id });
+  log(`Đã slice "${meta.name}" → ${name}`);
 }
 
 // ---------------------------------------------------------------- server + websockets

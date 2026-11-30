@@ -3,7 +3,9 @@
 #include <stdint.h>
 typedef struct { uint32_t cp; uint32_t off; uint8_t w, h; int8_t xo, yo; uint8_t adv; } font_glyph_t;
 typedef struct { const font_glyph_t *glyphs; uint16_t count; const uint8_t *bmp; uint8_t height; uint8_t ascent; } font_t;
-extern const font_t font_sm;
-extern const font_t font_md;
-extern const font_t font_lg;
-extern const font_t font_xl;
+extern const font_t f_cap;
+extern const font_t f_body;
+extern const font_t f_title;
+extern const font_t f_h2;
+extern const font_t f_num;
+extern const font_t f_clock;

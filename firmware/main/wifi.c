@@ -5,10 +5,15 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_sntp.h"
+#include <time.h>
+#include <sys/time.h>
 
 static const char *TAG = "wifi";
 net_state_t g_net;
 static int s_retry;
+
+static void on_time(struct timeval *tv) { g_net.time_ok = true; }
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -27,6 +32,15 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         g_net.sta_connected = true;
         s_retry = 0;
         ESP_LOGI(TAG, "got ip %s", g_net.ip);
+        static bool sntp_on;
+        if (!sntp_on) {  // clock for the idle screen and the finish time
+            sntp_on = true;
+            esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, "pool.ntp.org");
+            esp_sntp_setservername(1, "time.google.com");
+            sntp_set_time_sync_notification_cb(on_time);
+            esp_sntp_init();
+        }
     }
 }
 
@@ -39,6 +53,8 @@ int wifi_rssi(void)
 
 void wifi_start(bool force_ap)
 {
+    setenv("TZ", "ICT-7", 1);  // Vietnam, UTC+7
+    tzset();
     esp_netif_init();
     esp_event_loop_create_default();
     esp_netif_create_default_wifi_sta();
@@ -56,6 +72,7 @@ void wifi_start(bool force_ap)
         esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
         wifi_config_t apc = {0};
         snprintf((char *)apc.ap.ssid, sizeof(apc.ap.ssid), "P2S-Bridge-%02X%02X", mac[4], mac[5]);
+        strlcpy(g_net.ap_ssid, (char *)apc.ap.ssid, sizeof(g_net.ap_ssid));
         apc.ap.ssid_len = strlen((char *)apc.ap.ssid);
         strcpy((char *)apc.ap.password, "12345678");
         apc.ap.authmode = WIFI_AUTH_WPA2_PSK;

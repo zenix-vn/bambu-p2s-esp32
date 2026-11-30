@@ -534,6 +534,14 @@ bool jobs_submit_json(const char *json, int len)
     } else if (!strcmp(t, "status_req")) {
         g_ps.seq++;
         printer_publish("{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\"}}");
+    } else if (!strcmp(t, "alert")) {
+        const char *ti = cJSON_GetStringValue(cJSON_GetObjectItem(r, "title"));
+        const char *tx = cJSON_GetStringValue(cJSON_GetObjectItem(r, "text"));
+        strlcpy(g_alert.title, ti ? ti : "", sizeof(g_alert.title));
+        strlcpy(g_alert.text, tx ? tx : "", sizeof(g_alert.text));
+        g_alert.level = (uint8_t)cJSON_GetNumberValue(cJSON_GetObjectItem(r, "level"));
+        if (!ti && !tx) g_alert.level = 0;
+        g_alert.ms = millis();
     } else if (!strcmp(t, "thumb")) {
         if (cJSON_GetObjectItem(r, "none")) ui_thumb_none();
         else {

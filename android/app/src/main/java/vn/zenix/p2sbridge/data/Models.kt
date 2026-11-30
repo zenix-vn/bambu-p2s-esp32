@@ -44,14 +44,18 @@ data class PrinterStatus(
 data class Device(val online: Boolean = false, val fw: String = "", val ip: String = "", val connectedAt: Long = 0)
 data class Job(
     val id: String, val type: String, val title: String, val status: String, val phase: String, val err: String,
-    val done: Long, val size: Long, val speed: Long, val updatedAt: Long,
+    val done: Long, val size: Long, val speed: Long, val updatedAt: Long, val resultFileId: String = "",
 )
 data class Filament(val id: Int, val type: String, val color: String, val usedG: Double)
 data class Plate(val index: Int, val sliced: Boolean, val prediction: Int, val weight: Double, val filaments: List<Filament>)
 data class ServerFile(
     val id: String, val name: String, val size: Long, val uploadedAt: Long,
-    val plates: List<Plate>, val thumbs: List<Int>, val parseError: String,
-)
+    val plates: List<Plate>, val thumbs: List<Int>, val parseError: String, val kind: String = "",
+) {
+    /** a raw model (STL/OBJ/STEP) or a project without G-code: must be sliced first */
+    val needsSlice: Boolean get() = kind == "model" || (plates.isNotEmpty() && plates.none { it.sliced })
+}
+data class SlicerProfiles(val processes: List<String>, val filaments: List<String>)
 data class PrinterFile(val name: String, val size: Long, val date: String, val dir: Boolean)
 data class QueueItem(val id: String, val source: String, val fileId: String, val path: String, val name: String, val plate: Int, val harvestOk: Boolean?, val harvestReason: String)
 /** plates / thumbnails of a .3mf stored on the printer (read by the server through the ESP32) */
@@ -110,7 +114,7 @@ object Parse {
         val pr = o.optJSONObject("progress")
         return Job(
             o.str("id"), o.str("type"), o.str("title"), o.str("status"), o.str("phase"), o.str("err"),
-            pr?.optLong("done") ?: 0, pr?.optLong("size") ?: 0, pr?.optLong("speed") ?: 0, o.optLong("updatedAt"),
+            pr?.optLong("done") ?: 0, pr?.optLong("size") ?: 0, pr?.optLong("speed") ?: 0, o.optLong("updatedAt"), o.str("resultFileId"),
         )
     }
 
@@ -123,7 +127,7 @@ object Parse {
             )
         },
         o.optJSONArray("thumbs")?.let { a -> (0 until a.length()).map { a.optInt(it) } } ?: emptyList(),
-        o.str("parseError"),
+        o.str("parseError"), o.str("kind"),
     )
 
     fun printerFiles(a: JSONArray?) = a.list { PrinterFile(it.str("n"), it.optLong("s"), it.str("m"), it.optInt("d") == 1) }

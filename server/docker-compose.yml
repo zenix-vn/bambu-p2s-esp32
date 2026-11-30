@@ -4,7 +4,21 @@ services:
     container_name: p2s-bridge
     restart: unless-stopped
     env_file: .env
+    environment:
+      SLICER_URL: http://slicer:8470
     ports:
       - "127.0.0.1:8460:8460"
     volumes:
       - ./data:/data
+    depends_on:
+      - slicer
+
+  # Bambu Studio CLI, only reachable from p2s-bridge (not published on the host)
+  slicer:
+    build: ./slicer
+    container_name: p2s-slicer
+    restart: unless-stopped
+    mem_limit: 4g
+    cpus: 2
+    tmpfs:
+      - /work:size=2g,uid=1001

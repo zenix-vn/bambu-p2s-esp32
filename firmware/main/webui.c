@@ -7,6 +7,7 @@
 #include "esp_http_server.h"
 #include "esp_system.h"
 #include "esp_log.h"
+#include "gfx.h"
 
 static const char *TAG = "web";
 
@@ -148,6 +149,19 @@ static esp_err_t h_status(httpd_req_t *r)
     return ESP_OK;
 }
 
+// debug: /api/mirror?on=1&screen=N  - copy the display to the USB console, optionally force a screen
+static esp_err_t h_mirror(httpd_req_t *r)
+{
+    char q[64] = "", v[8];
+    httpd_req_get_url_query_str(r, q, sizeof(q));
+    g_gfx_mirror = httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK && v[0] == '1';
+    int scr = -1;
+    if (httpd_query_key_value(q, "screen", v, sizeof(v)) == ESP_OK) scr = atoi(v);
+    ui_debug(scr);
+    httpd_resp_sendstr(r, g_gfx_mirror ? "mirror on" : "mirror off");
+    return ESP_OK;
+}
+
 void webui_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
@@ -162,4 +176,6 @@ void webui_start(void)
     httpd_register_uri_handler(h, &u1);
     httpd_register_uri_handler(h, &u2);
     httpd_register_uri_handler(h, &u3);
+    httpd_uri_t u4 = {.uri = "/api/mirror", .method = HTTP_GET, .handler = h_mirror};
+    httpd_register_uri_handler(h, &u4);
 }

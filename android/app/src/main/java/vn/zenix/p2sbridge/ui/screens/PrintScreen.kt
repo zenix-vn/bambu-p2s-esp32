@@ -102,7 +102,7 @@ private fun PhoneSource(vm: AppViewModel, ui: UiState) {
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.jobsItem(ui: UiState, vm: AppViewModel) {
-    val active = ui.jobs.filter { (it.type == "upload" || it.type == "ota") && (it.status == "running" || System.currentTimeMillis() - it.updatedAt < 120_000) }.take(3)
+    val active = ui.jobs.filter { it.type in setOf("upload", "ota", "slice") && (it.status == "running" || System.currentTimeMillis() - it.updatedAt < 120_000) }.take(3)
     if (active.isNotEmpty()) item {
         SectionCard(title = "Tiến trình") { active.forEach { j -> JobRow(j) { vm.cancelJob(j) } } }
     }
@@ -118,7 +118,11 @@ private fun ServerSource(vm: AppViewModel, ui: UiState) {
         items(ui.files, key = { it.id }) { f ->
             FileRow(
                 thumb = f.thumbs.firstOrNull()?.let { vm.api.url("/api/files/${f.id}/thumb/$it") },
-                title = f.name, sub = "${fmtMb(f.size)} · ${f.plates.count { it.sliced }} plate đã slice",
+                title = f.name, sub = fmtMb(f.size) + " · " + when {
+                    f.kind == "model" -> "mô hình, cần slice"
+                    f.needsSlice -> "chưa slice"
+                    else -> "${f.plates.count { it.sliced }} plate đã slice"
+                },
                 onClick = { vm.openFile.value = f }, onDelete = { delFile = f },
             )
         }
@@ -315,9 +319,107 @@ fun autoMapping(fil: List<Filament>, trays: List<Tray>): List<Int> {
     }
 }
 
+private val FIL_DEFAULT = mapOf("PLA" to "Bambu PLA Basic", "PETG" to "Bambu PETG HF", "ABS" to "Bambu ABS", "ASA" to "Bambu ASA", "TPU" to "Bambu TPU", "PC" to "Bambu PC")
+
+/** Slice a model / unsliced project with Bambu Studio on the server. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SliceSheet(vm: AppViewModel, ui: UiState, file: ServerFile, onClose: () -> Unit) {
+    val nozzle = ui.status?.nozzle?.takeIf { it > 0 }?.let { "%.1f".format(java.util.Locale.US, it) } ?: "0.4"
+    var profiles by remember { mutableStateOf<SlicerProfiles?>(null) }
+    var error by remember { mutableStateOf("") }
+    var process by remember { mutableStateOf("") }
+    var filament by remember { mutableStateOf("") }
+    var support by remember { mutableStateOf(false) }
+    var project by remember { mutableStateOf(false) }
+    LaunchedEffect(nozzle) {
+        runCatching { vm.slicerProfiles(nozzle) }.onSuccess { p ->
+            profiles = p
+            process = p.processes.firstOrNull { it.startsWith("0.20mm Standard") } ?: p.processes.firstOrNull().orEmpty()
+            val st = ui.status
+            val type = (st?.trays?.firstOrNull { it.present && it.idx == st.trayNow } ?: st?.trays?.firstOrNull { it.present })?.type ?: "PLA"
+            val want = FIL_DEFAULT[type.uppercase().split('-', ' ').first()] ?: "Bambu PLA Basic"
+            filament = p.filaments.firstOrNull { it.startsWith("$want @") } ?: p.filaments.firstOrNull().orEmpty()
+        }.onFailure { error = it.message ?: "Không tải được profile" }
+    }
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(P2SIcons.Layers, null, tint = P2SColors.Accent, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Slice trên server", style = MaterialTheme.typography.titleLarge)
+            }
+            Text(file.name + " · " + fmtMb(file.size), style = MaterialTheme.typography.bodySmall, maxLines = 3)
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(96.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
+                    if (file.thumbs.isNotEmpty()) AuthImage(vm.api.url("/api/files/${file.id}/thumb/${file.thumbs.first()}"), Modifier.fillMaxSize().padding(6.dp), ContentScale.Fit)
+                    else Icon(P2SIcons.Upload3mf, null, tint = P2SColors.Muted)
+                }
+                Spacer(Modifier.width(14.dp))
+                Text(if (file.kind == "model") "Mô hình sẽ được tự xoay, xếp lên bàn và slice bằng Bambu Studio với profile chính hãng của P2S."
+                     else "File này chưa có G-code. Slice lại trên server để in được.", style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(16.dp))
+            val p = profiles
+            when {
+                error.isNotEmpty() -> Text(error, color = P2SColors.Red, style = MaterialTheme.typography.bodyMedium)
+                p == null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp))
+                    Text("Đang tải profile…", style = MaterialTheme.typography.bodySmall)
+                }
+                else -> {
+                    PickRow(Icons.Rounded.Tune, "Đầu phun", "$nozzle mm", emptyList()) {}
+                    PickRow(P2SIcons.Layers, "Chất lượng", process.removeSuffix(" @BBL P2S").substringBefore(" @BBL"), p.processes) { process = it }
+                    PickRow(P2SIcons.Spool, "Loại nhựa", filament.substringBefore(" @BBL"), p.filaments) { filament = it }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Park, null, tint = P2SColors.Muted, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Tạo support (dạng cây)", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Switch(support, { support = it })
+                    }
+                    if (file.name.lowercase().endsWith(".3mf")) Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Inventory2, null, tint = P2SColors.Muted, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Giữ cài đặt có sẵn trong file", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Switch(project, { project = it })
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Button({ vm.slice(file, nozzle, process, filament, support, project); onClose() },
+                        Modifier.fillMaxWidth().heightIn(min = 54.dp), shape = RoundedCornerShape(14.dp), enabled = process.isNotEmpty() && filament.isNotEmpty()) {
+                        Icon(P2SIcons.Layers, null); Spacer(Modifier.width(8.dp)); Text("Slice")
+                    }
+                    Text("Slice xong, file mới tự mở để in hoặc thêm vào hàng đợi.", style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PickRow(icon: ImageVector, label: String, value: String, options: List<String>, onPick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = options.isNotEmpty()) { open = true }.padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, tint = P2SColors.Muted, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(value, style = MaterialTheme.typography.bodyMedium, color = P2SColors.Accent, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 200.dp))
+            if (options.isNotEmpty()) Icon(Icons.Rounded.ExpandMore, null, tint = P2SColors.Muted)
+        }
+        DropdownMenu(open, { open = false }, Modifier.heightIn(max = 360.dp)) {
+            options.forEach { o -> DropdownMenuItem(text = { Text(o.substringBefore(" @BBL")) }, onClick = { onPick(o); open = false }) }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?, onClose: () -> Unit) {
+    if (file != null && file.needsSlice) { SliceSheet(vm, ui, file, onClose); return }
     val name = file?.name ?: sdPath?.substringAfterLast('/') ?: return
     if (sdPath != null) LaunchedEffect(sdPath) { if (ui.pmeta[sdPath] == null) vm.requestMeta(sdPath) }
     val pm = sdPath?.let { ui.pmeta[it] }

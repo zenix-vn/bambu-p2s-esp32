@@ -57,6 +57,9 @@ function connectWs() {
         const i = S.jobs.findIndex((j) => j.id === m.job.id);
         if (i >= 0) S.jobs[i] = m.job; else S.jobs.unshift(m.job);
         renderJobs(); renderFw();
+        if (m.job.type === 'slice' && m.job.status === 'done' && m.job.resultFileId) {
+          setTimeout(() => { const nf = S.files.find((x) => x.id === m.job.resultFileId); if (nf) openPrintDialog({ serverFile: nf }); }, 300);
+        }
         if (m.job.status === 'done' && m.job.phase) toast('' + m.job.title + ' — ' + m.job.phase);
         if (m.job.status === 'error') toast(m.job.title + ': ' + m.job.err, 5000);
         break;
@@ -186,7 +189,7 @@ $('#fileInput').onchange = () => {
 function renderServerFiles() {
   $('#serverFiles').innerHTML = S.files.length ? S.files.map((f) => `
     <div class="it">${f.thumbs && f.thumbs.length ? `<img src="/api/files/${f.id}/thumb/${f.thumbs[0]}">` : '<img>'}
-      <div class="nm">${esc(f.name)}<small>${mb(f.size)} · ${f.plates.filter((p) => p.sliced).length || 0} plate đã slice</small></div>
+      <div class="nm">${esc(f.name)}<small>${mb(f.size)} · ${f.kind === 'model' ? 'mô hình, cần slice' : (f.plates.filter((p) => p.sliced).length ? f.plates.filter((p) => p.sliced).length + ' plate đã slice' : 'chưa slice')}</small></div>
       <button class="btn small" data-print="${f.id}">In…</button><button class="btn small" data-del="${f.id}">${ic('close')}</button></div>`).join('')
     : '<p class="muted small">Chưa có file.</p>';
   $('#serverFiles').querySelectorAll('[data-print]').forEach((b) => (b.onclick = () => openPrintDialog({ serverFile: S.files.find((x) => x.id === b.dataset.print) })));
@@ -197,12 +200,12 @@ function renderServerFiles() {
 }
 
 function renderJobs() {
-  const active = S.jobs.filter((j) => j.type === 'upload' || j.type === 'ota').slice(0, 5);
+  const active = S.jobs.filter((j) => j.type === 'upload' || j.type === 'ota' || j.type === 'slice').slice(0, 5);
   $('#jobsBox').innerHTML = active.length ? `<div class="card"><b>Tiến trình</b><div class="list">${active.map((j) => {
     const pr = j.progress && j.progress.size ? j.progress.done / j.progress.size * 100 : 0;
     const st = { queued: 'Chờ', running: 'Đang chạy', done: 'Xong', error: 'Lỗi' }[j.status];
     return `<div class="it job"><div class="nm">${esc(j.title)}<small><span class="st ${j.status}">${st}</span> ${esc(j.phase || '')} ${j.err ? '· ' + esc(j.err) : ''}</small>
-      ${j.status === 'running' ? `<div class="prog"><div style="width:${pr}%"></div><span>${pr.toFixed(0)}% · ${mb(j.progress.done)} / ${mb(j.progress.size)}${j.progress.speed ? ' · ' + Math.round(j.progress.speed / 1024) + ' KB/s' : ''}</span></div>` : ''}</div>
+      ${j.status === 'running' && j.progress && j.progress.size ? `<div class="prog"><div style="width:${pr}%"></div><span>${pr.toFixed(0)}% · ${mb(j.progress.done)} / ${mb(j.progress.size)}${j.progress.speed ? ' · ' + Math.round(j.progress.speed / 1024) + ' KB/s' : ''}</span></div>` : ''}</div>
       ${j.status === 'running' ? `<button class="btn small" data-cancel="${j.id}">Huỷ</button>` : ''}</div>`;
   }).join('')}</div></div>` : '';
   $('#jobsBox').querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = act(() => api(`/api/jobs/${b.dataset.cancel}/cancel`, { method: 'POST' }))));
@@ -224,7 +227,39 @@ function autoMapping(filaments) {
   });
 }
 
+
+// ------------------------------------------------------------ slicing on the server
+const FIL_DEFAULT = { PLA: 'Bambu PLA Basic', PETG: 'Bambu PETG HF', ABS: 'Bambu ABS', ASA: 'Bambu ASA', TPU: 'Bambu TPU', PC: 'Bambu PC' };
+async function openSliceDialog(f) {
+  const nz = String((S.status && S.status.nd) || '0.4');
+  $('#dlgTitle').textContent = 'Slice trên server';
+  $('#dlgBody').innerHTML = `<p class="small" style="word-break:break-word">${esc(f.name)} · ${mb(f.size)}</p><p class="muted small">Đang tải danh sách profile…</p>`;
+  $('#dlg').classList.remove('hidden');
+  const pr = await api('/api/slicer/profiles?nozzle=' + nz);
+  const t = (trays().find((x) => x.p && x.idx === (S.status || {}).trayNow) || trays().find((x) => x.p) || {}).t || 'PLA';
+  const want = FIL_DEFAULT[String(t).toUpperCase().split(/[-\s]/)[0]] || 'Bambu PLA Basic';
+  const filDef = pr.filaments.find((x) => x.startsWith(want + ' @')) || pr.filaments[0];
+  const procDef = pr.processes.find((x) => x.startsWith('0.20mm Standard')) || pr.processes[0];
+  const opt = (list, sel) => list.map((x) => `<option ${x === sel ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  $('#dlgBody').innerHTML = `
+    ${f.thumbs && f.thumbs.length ? `<div class="plates"><div class="plate sel"><img src="/api/files/${f.id}/thumb/${f.thumbs[0]}"><div>Xem trước</div></div></div>` : ''}
+    <p class="small" style="word-break:break-word">${esc(f.name)} · ${mb(f.size)}</p>
+    <label class="small">Đầu phun</label><input value="${esc(nz)} mm (theo máy in)" disabled>
+    <label class="small">Chất lượng</label><select id="slProc" class="sel" style="width:100%">${opt(pr.processes, procDef)}</select>
+    <label class="small">Loại nhựa</label><select id="slFil" class="sel" style="width:100%">${opt(pr.filaments, filDef)}</select>
+    <div class="opt"><span>Tạo support (dạng cây)</span><input type="checkbox" id="slSup"></div>
+    ${/\.3mf$/i.test(f.name) ? '<div class="opt"><span>Giữ cài đặt có sẵn trong file 3mf</span><input type="checkbox" id="slProj"></div>' : ''}
+    <p class="muted small">Mô hình được tự xoay và xếp lên bàn. Slice xong, file mới sẽ mở ra để in hoặc thêm vào hàng đợi.</p>
+    <div class="row gap"><button class="btn primary" id="slGo" style="flex:1">${ic('layers')} Slice</button></div>`;
+  $('#slGo').onclick = act(async () => {
+    await api(`/api/files/${f.id}/slice`, { method: 'POST', body: { nozzle: nz, process: $('#slProc').value, filament: $('#slFil').value,
+      support: $('#slSup').checked, project: !!($('#slProj') && $('#slProj').checked) } });
+    S.waitSliceOf = f.id;
+    closeDlg(); toast('Đang slice trên server…', 4000); document.querySelector('nav [data-tab=print]').click();
+  });
+}
 function openPrintDialog({ serverFile, sdPath }) {
+  if (serverFile && (serverFile.kind === 'model' || (serverFile.plates.length && !serverFile.plates.some((p) => p.sliced)))) return openSliceDialog(serverFile).catch((e) => toast(e.message, 5000));
   // for files on the printer, reuse metadata of a server copy with the same name if we have one
   const name = serverFile ? serverFile.name : sdPath.split('/').pop();
   const pm = sdPath && S.pmeta && S.pmeta[sdPath];
