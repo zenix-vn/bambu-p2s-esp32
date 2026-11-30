@@ -1,0 +1,9 @@
+.admin_password.txt
+backup/
+firmware/.pio/
+firmware/main/secrets.h
+firmware/managed_components/
+firmware/sdkconfig.*
+server/node_modules/
+server/data/
+server/.env

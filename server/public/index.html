@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>P2S Bridge</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm">
+    <div class="logo">P2S Bridge</div>
+    <p class="muted">Điều khiển máy in Bambu Lab P2S từ xa</p>
+    <input id="pw" type="password" placeholder="Mật khẩu" autocomplete="current-password">
+    <button class="btn primary">Đăng nhập</button>
+    <p id="loginErr" class="err"></p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">P2S</div>
+    <div id="stateChip" class="chip">—</div>
+    <div class="dots"><span id="dotDev" class="dot" title="ESP32"></span><span id="dotPr" class="dot" title="Máy in"></span></div>
+  </header>
+
+  <main>
+    <!-- STATUS -->
+    <section id="tab-status" class="tab">
+      <div class="card hero">
+        <div class="task" id="task">—</div>
+        <div class="heroRow">
+          <div class="ring"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" class="track"/><circle id="ringArc" cx="60" cy="60" r="52" class="arc"/></svg><div id="pct" class="pct">0%</div></div>
+          <div class="heroInfo">
+            <div><span class="muted">Còn lại</span><b id="remain">—</b></div>
+            <div><span class="muted">Xong lúc</span><b id="eta">—</b></div>
+            <div><span class="muted">Lớp</span><b id="layer">—</b></div>
+          </div>
+        </div>
+        <div id="hmsBox" class="warn hidden"></div>
+        <div class="controls">
+          <button class="btn" id="btnPause">⏸ Tạm dừng</button>
+          <button class="btn" id="btnResume">▶ Tiếp tục</button>
+          <button class="btn danger" id="btnStop">■ Dừng</button>
+        </div>
+      </div>
+
+      <div class="card cam">
+        <div class="row between"><b>📷 Camera</b><span id="camTime" class="small muted"></span></div>
+        <div class="camBox"><img id="camImg" alt=""><span id="camMsg" class="muted small">Chưa có ảnh — bấm "Chụp ảnh"</span></div>
+        <div class="row gap"><button class="btn primary" id="btnSnap">📷 Chụp ảnh</button>
+          <label class="small muted row" style="gap:6px"><input type="checkbox" id="camAuto" style="width:auto;margin:0"> Tự chụp mỗi 30 giây</label></div>
+      </div>
+
+      <div class="grid3">
+        <div class="card stat"><span class="muted">Đầu phun</span><b id="tNoz">—</b></div>
+        <div class="card stat"><span class="muted">Bàn nhiệt</span><b id="tBed">—</b></div>
+        <div class="card stat"><span class="muted">Buồng</span><b id="tCham">—</b></div>
+      </div>
+
+      <div class="card">
+        <div class="row between"><b>AMS</b><span class="muted" id="amsInfo"></span></div>
+        <div id="ams" class="ams"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between"><b>Điều khiển</b></div>
+        <div class="row gap">
+          <button class="btn" id="btnLight">💡 Đèn</button>
+          <select id="speed" class="sel">
+            <option value="1">Im lặng</option><option value="2">Tiêu chuẩn</option><option value="3">Thể thao</option><option value="4">Tốc độ cao</option>
+          </select>
+        </div>
+        <div class="fans muted" id="fans"></div>
+      </div>
+    </section>
+
+    <!-- PRINT A NEW FILE -->
+    <section id="tab-print" class="tab hidden">
+      <div class="card">
+        <b>Tải file .3mf lên</b>
+        <p class="muted small">File phải được slice sẵn trong Bambu Studio / OrcaSlicer (có G-code), thường tên là <i>*.gcode.3mf</i>.</p>
+        <label class="drop" id="drop">
+          <input type="file" id="fileInput" accept=".3mf">
+          <span>Chọn file .3mf</span>
+        </label>
+        <div id="upProg" class="prog hidden"><div></div><span></span></div>
+      </div>
+      <div id="jobsBox"></div>
+      <div class="card">
+        <b>File đã tải lên server</b>
+        <div id="serverFiles" class="list"></div>
+      </div>
+    </section>
+
+    <!-- PRINTER STORAGE -->
+    <section id="tab-sd" class="tab hidden">
+      <div class="card">
+        <div class="row between">
+          <select id="sdPath" class="sel"><option value="/">Thẻ nhớ /</option><option value="/cache">/cache</option></select>
+          <button class="btn" id="btnLs">↻ Tải lại</button>
+        </div>
+        <p class="muted small" id="sdInfo"></p>
+        <div id="sdList" class="list"></div>
+      </div>
+    </section>
+
+    <!-- LOG / SETTINGS -->
+    <section id="tab-log" class="tab hidden">
+      <div class="card">
+        <b>Thiết bị</b>
+        <div id="devInfo" class="small kv"></div>
+        <div class="row gap"><button class="btn" id="btnRefresh">↻ Đồng bộ trạng thái</button><button class="btn" id="btnReboot">⟲ Khởi động lại ESP32</button></div>
+      </div>
+      <div class="card" id="fwCard">
+        <div class="row between"><b>Firmware ESP32</b><span id="fwCur" class="small muted"></span></div>
+        <div id="fwInfo" class="small muted kv"></div>
+        <label class="drop" style="padding:14px"><input type="file" id="fwFile" accept=".bin"><span>Tải lên firmware .bin</span></label>
+        <button class="btn primary" id="fwInstall" style="margin-top:10px" disabled>⬆ Cập nhật ESP32</button>
+        <div id="fwProg" class="prog hidden"><div></div><span></span></div>
+      </div>
+      <div class="card" id="tgCard">
+        <div class="row between"><b>Thông báo Telegram</b><span id="tgState" class="small muted"></span></div>
+        <ol class="small muted steps">
+          <li>Trên Telegram, chat với <b>@BotFather</b> → gửi <code>/newbot</code> → đặt tên → copy <b>token</b>.</li>
+          <li>Dán token vào ô dưới và bấm <b>Lưu token</b>.</li>
+          <li>Mở bot vừa tạo, bấm <b>Start</b> (hoặc gửi 1 tin bất kỳ), rồi bấm <b>Liên kết chat</b>.</li>
+        </ol>
+        <input id="tgToken" placeholder="Bot token, vd 123456789:AAH...">
+        <div class="row gap"><button class="btn" id="tgSave">Lưu token</button><button class="btn" id="tgDetect">Liên kết chat</button><button class="btn" id="tgTest">Gửi thử</button></div>
+        <div id="tgEvents" class="small" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <b>Cài đặt lệnh in</b>
+        <label class="small">Kiểu đường dẫn file khi gửi lệnh in</label>
+        <select id="urlMode" class="sel"><option value="sdcard">file:///sdcard/… (mặc định)</option><option value="ftp">ftp:///…</option></select>
+        <details><summary class="small">Gửi lệnh MQTT thô (nâng cao)</summary>
+          <textarea id="raw" rows="4" placeholder='{"print":{"command":"gcode_line","param":"M115\n","sequence_id":"1"}}'></textarea>
+          <button class="btn" id="btnRaw">Gửi</button>
+          <input id="gcodeLine" placeholder="Hoặc 1 dòng G-code, vd: G28">
+          <button class="btn" id="btnGcode">Gửi G-code</button>
+        </details>
+        <button class="btn" id="btnLogout">Đăng xuất</button>
+      </div>
+      <div class="card"><b>Nhật ký</b><div id="log" class="log"></div></div>
+    </section>
+  </main>
+
+  <nav>
+    <button data-tab="status" class="on"><i>◉</i>Trạng thái</button>
+    <button data-tab="print"><i>＋</i>In file mới</button>
+    <button data-tab="sd"><i>▤</i>Thẻ nhớ</button>
+    <button data-tab="log"><i>☰</i>Nhật ký</button>
+  </nav>
+</div>
+
+<!-- print dialog -->
+<div id="dlg" class="dlg hidden">
+  <div class="sheet">
+    <div class="row between"><b id="dlgTitle">In</b><button class="x" id="dlgClose">✕</button></div>
+    <div id="dlgBody"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

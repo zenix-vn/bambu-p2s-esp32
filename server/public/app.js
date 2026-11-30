@@ -1,0 +1,419 @@
+'use strict';
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const S = { device: {}, status: null, jobs: [], files: [], printerFiles: {}, log: [], settings: {} };
+let ws, wsTimer;
+
+// ------------------------------------------------------------ api
+async function api(path, opts = {}) {
+  const r = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opts,
+    body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body });
+  if (r.status === 401) { showLogin(); throw new Error('Chưa đăng nhập'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function toast(msg, ms = 3000) {
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), ms);
+}
+const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast('⚠ ' + e.message, 4500); } };
+const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
+const fmtMin = (m) => (m > 0 ? (m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`) : '—');
+const fmtSec = (s) => fmtMin(Math.round(s / 60));
+
+// ------------------------------------------------------------ login
+function showLogin() { $('#login').classList.remove('hidden'); $('#app').classList.add('hidden'); }
+$('#loginForm').onsubmit = async (e) => {
+  e.preventDefault();
+  $('#loginErr').textContent = '';
+  try {
+    await api('/api/login', { method: 'POST', body: { password: $('#pw').value } });
+    start();
+  } catch (err) { $('#loginErr').textContent = err.message; }
+};
+
+async function start() {
+  try { Object.assign(S, await api('/api/state')); } catch { return; }
+  $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
+  renderAll();
+  connectWs();
+  api('/api/telegram').then(renderTg).catch(() => {});
+  api('/api/firmware').then(renderFw).catch(() => {});
+}
+
+function connectWs() {
+  clearTimeout(wsTimer);
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/client');
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    switch (m.t) {
+      case 'snapshot': Object.assign(S, m); renderAll(); break;
+      case 'status': S.status = m.status; S.statusAt = m.at; renderStatus(); break;
+      case 'device': S.device = m.device; renderStatus(); renderDevice(); renderFw(); break;
+      case 'job': {
+        const i = S.jobs.findIndex((j) => j.id === m.job.id);
+        if (i >= 0) S.jobs[i] = m.job; else S.jobs.unshift(m.job);
+        renderJobs(); renderFw();
+        if (m.job.status === 'done' && m.job.phase) toast('✓ ' + m.job.title + ' — ' + m.job.phase);
+        if (m.job.status === 'error') toast('⚠ ' + m.job.title + ': ' + m.job.err, 5000);
+        break;
+      }
+      case 'log': S.log.push(m.line); if (S.log.length > 200) S.log.shift(); renderLog(); break;
+      case 'files': S.printerFiles[m.path] = { items: m.items, at: m.at }; renderSd(); break;
+      case 'files_server': S.files = m.files; renderServerFiles(); break;
+      case 'settings': S.settings = m.settings; renderDevice(); break;
+      case 'camera': S.snapshot = m.snapshot; renderCam(); break;
+    }
+  };
+  ws.onclose = () => { wsTimer = setTimeout(connectWs, 3000); };
+}
+
+// ------------------------------------------------------------ tabs
+document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
+  document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== 'tab-' + b.dataset.tab));
+  if (b.dataset.tab === 'sd' && !S.printerFiles[$('#sdPath').value]) loadSd();
+}));
+
+// ------------------------------------------------------------ status
+const STATES = { RUNNING: ['ĐANG IN', '#22c55e'], PAUSE: ['TẠM DỪNG', '#eab308'], FINISH: ['HOÀN TẤT', '#38bdf8'], FAILED: ['LỖI', '#ef4444'],
+  PREPARE: ['CHUẨN BỊ', '#f97316'], SLICING: ['ĐANG SLICE', '#f97316'], IDLE: ['SẴN SÀNG', '#38bdf8'] };
+const SPEEDS = { 1: 'Im lặng', 2: 'Tiêu chuẩn', 3: 'Thể thao', 4: 'Tốc độ cao' };
+
+function trays() {
+  const p = S.status || {};
+  const out = [];
+  (p.ams || []).forEach((a, ai) => (a.tr || []).forEach((t, ti) => out.push({ ...t, idx: ai * 4 + ti, label: `A${ai + 1}-${ti + 1}` })));
+  return out;
+}
+
+function renderStatus() {
+  const p = S.status || {};
+  const devOn = !!S.device.online;
+  $('#dotDev').classList.toggle('on', devOn);
+  $('#dotPr').classList.toggle('on', devOn && (!!p.online || !!p.paused));
+  let [txt, col] = STATES[p.state] || [p.state || '—', '#8a94a6'];
+  if (!devOn) [txt, col] = ['ESP32 OFFLINE', '#ef4444'];
+  else if (p.paused) [txt, col] = ['ĐANG CHÉP FILE', '#38bdf8'];
+  else if (!p.online) [txt, col] = ['MÁY IN MẤT KẾT NỐI', '#ef4444'];
+  const chip = $('#stateChip'); chip.textContent = txt; chip.style.color = col;
+  $('#task').textContent = p.task || '(chưa có lệnh in)';
+  const pct = p.pct || 0;
+  $('#pct').textContent = pct + '%';
+  $('#ringArc').style.strokeDashoffset = 326.7 * (1 - pct / 100);
+  $('#ringArc').style.stroke = p.state === 'PAUSE' ? '#eab308' : p.state === 'FAILED' ? '#ef4444' : '#22c55e';
+  $('#remain').textContent = fmtMin(p.remain);
+  const running = p.state === 'RUNNING' || p.state === 'PAUSE' || p.state === 'PREPARE';
+  $('#eta').textContent = running && p.remain > 0 ? new Date(Date.now() + p.remain * 60e3).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) : '—';
+  $('#layer').textContent = p.layers ? `${p.layer} / ${p.layers}` : '—';
+  $('#tNoz').textContent = p.noz !== undefined ? `${Math.round(p.noz)}° / ${p.nozT}°` : '—';
+  $('#tBed').textContent = p.bed !== undefined ? `${Math.round(p.bed)}° / ${p.bedT}°` : '—';
+  $('#tCham').textContent = p.cham !== undefined ? `${p.cham}°` : '—';
+  const hb = $('#hmsBox');
+  if (p.hms > 0 || p.err) { hb.classList.remove('hidden'); hb.textContent = `⚠ Máy in có ${p.hms || 0} cảnh báo HMS${p.err ? `, mã lỗi ${p.err} (0x${(+p.err).toString(16).toUpperCase()})` : ''} — xem trên màn hình máy in.`; }
+  else hb.classList.add('hidden');
+  $('#btnPause').disabled = p.state !== 'RUNNING';
+  $('#btnResume').disabled = p.state !== 'PAUSE';
+  $('#btnStop').disabled = !running;
+  $('#btnLight').textContent = p.light ? '💡 Đèn: bật' : '💡 Đèn: tắt';
+  if (document.activeElement !== $('#speed') && p.spd) $('#speed').value = p.spd;
+  $('#fans').textContent = p.fan ? `Quạt làm mát ${p.fan[0]}% · phụ ${p.fan[1]}% · buồng ${p.fan[2]}% · WiFi máy in ${p.wifi} dBm` : '';
+  const ams = $('#ams');
+  const ts = trays();
+  ams.innerHTML = ts.length ? ts.map((t) => `<div class="tray ${p.trayNow === t.idx ? 'now' : ''}"><div class="sw" style="background:${t.p ? '#' + t.c.slice(0, 6) : 'transparent'}"></div>${t.p ? esc(t.t) : '—'}<br><span class="muted">${t.label}${t.r >= 0 ? ' · ' + t.r + '%' : ''}</span></div>`).join('')
+    : '<span class="muted small">Không có AMS</span>';
+  const a0 = (p.ams || [])[0];
+  $('#amsInfo').textContent = a0 ? `Độ ẩm ${a0.h} · ${a0.tp}°C` : '';
+}
+
+const taskName = () => (S.status && S.status.task) || 'lệnh in hiện tại';
+$('#btnPause').onclick = act(async () => {
+  if (!confirm(`Tạm dừng "${taskName()}"?\n\nĐầu phun sẽ dừng lại trên vật in. Bấm "Tiếp tục" để in tiếp.`)) return;
+  await api('/api/printer/cmd', { method: 'POST', body: { action: 'pause', confirm: true } });
+  toast('Đã gửi lệnh tạm dừng');
+});
+$('#btnResume').onclick = act(() => api('/api/printer/cmd', { method: 'POST', body: { action: 'resume' } }));
+$('#btnStop').onclick = act(async () => {
+  if (!confirm(`DỪNG HẲN "${taskName()}"?`)) return;
+  if (!confirm('Xác nhận lần nữa: lệnh in sẽ bị huỷ và KHÔNG THỂ in tiếp được.\n\nVẫn dừng?')) return;
+  await api('/api/printer/cmd', { method: 'POST', body: { action: 'stop', confirm: true } });
+  toast('Đã gửi lệnh dừng');
+});
+$('#btnLight').onclick = act(() => api('/api/printer/cmd', { method: 'POST', body: { action: 'light', on: !(S.status || {}).light } }));
+$('#speed').onchange = act(() => api('/api/printer/cmd', { method: 'POST', body: { action: 'speed', level: +$('#speed').value } }));
+
+// ------------------------------------------------------------ upload
+$('#fileInput').onchange = () => {
+  const f = $('#fileInput').files[0];
+  if (!f) return;
+  const box = $('#upProg'), bar = box.firstElementChild, lab = box.lastElementChild;
+  box.classList.remove('hidden');
+  const xhr = new XMLHttpRequest();
+  xhr.open('PUT', '/api/files?name=' + encodeURIComponent(f.name));
+  xhr.upload.onprogress = (e) => { const p = e.loaded / e.total * 100; bar.style.width = p + '%'; lab.textContent = `Tải lên server ${p.toFixed(0)}% (${mb(e.loaded)} / ${mb(e.total)})`; };
+  xhr.onload = () => {
+    box.classList.add('hidden'); $('#fileInput').value = '';
+    let j = {}; try { j = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status !== 200) return toast('⚠ ' + (j.error || 'Tải lên lỗi'), 5000);
+    S.files = [j, ...S.files.filter((x) => x.id !== j.id)];
+    renderServerFiles();
+    openPrintDialog({ serverFile: j });
+  };
+  xhr.onerror = () => { box.classList.add('hidden'); toast('⚠ Mất kết nối khi tải lên', 5000); };
+  xhr.send(f);
+};
+
+function renderServerFiles() {
+  $('#serverFiles').innerHTML = S.files.length ? S.files.map((f) => `
+    <div class="it">${f.thumbs && f.thumbs.length ? `<img src="/api/files/${f.id}/thumb/${f.thumbs[0]}">` : '<img>'}
+      <div class="nm">${esc(f.name)}<small>${mb(f.size)} · ${f.plates.filter((p) => p.sliced).length || 0} plate đã slice</small></div>
+      <button class="btn small" data-print="${f.id}">In…</button><button class="btn small" data-del="${f.id}">✕</button></div>`).join('')
+    : '<p class="muted small">Chưa có file.</p>';
+  $('#serverFiles').querySelectorAll('[data-print]').forEach((b) => (b.onclick = () => openPrintDialog({ serverFile: S.files.find((x) => x.id === b.dataset.print) })));
+  $('#serverFiles').querySelectorAll('[data-del]').forEach((b) => (b.onclick = act(async () => {
+    if (!confirm('Xoá file khỏi server?')) return;
+    await api('/api/files/' + b.dataset.del, { method: 'DELETE' });
+  })));
+}
+
+function renderJobs() {
+  const active = S.jobs.filter((j) => j.type === 'upload' || j.type === 'ota').slice(0, 5);
+  $('#jobsBox').innerHTML = active.length ? `<div class="card"><b>Tiến trình</b><div class="list">${active.map((j) => {
+    const pr = j.progress && j.progress.size ? j.progress.done / j.progress.size * 100 : 0;
+    const st = { queued: 'Chờ', running: 'Đang chạy', done: 'Xong', error: 'Lỗi' }[j.status];
+    return `<div class="it job"><div class="nm">${esc(j.title)}<small><span class="st ${j.status}">${st}</span> ${esc(j.phase || '')} ${j.err ? '· ' + esc(j.err) : ''}</small>
+      ${j.status === 'running' ? `<div class="prog"><div style="width:${pr}%"></div><span>${pr.toFixed(0)}% · ${mb(j.progress.done)} / ${mb(j.progress.size)}${j.progress.speed ? ' · ' + Math.round(j.progress.speed / 1024) + ' KB/s' : ''}</span></div>` : ''}</div>
+      ${j.status === 'running' ? `<button class="btn small" data-cancel="${j.id}">Huỷ</button>` : ''}</div>`;
+  }).join('')}</div></div>` : '';
+  $('#jobsBox').querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = act(() => api(`/api/jobs/${b.dataset.cancel}/cancel`, { method: 'POST' }))));
+}
+
+// ------------------------------------------------------------ print dialog
+function autoMapping(filaments) {
+  const ts = trays().filter((t) => t.p);
+  const dist = (a, b) => {
+    const h = (s) => [0, 2, 4].map((i) => parseInt((s || '000000').replace('#', '').slice(i, i + 2), 16) || 0);
+    const x = h(a), y = h(b);
+    return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+  };
+  return filaments.map((f) => {
+    const same = ts.filter((t) => t.t.toUpperCase() === (f.type || '').toUpperCase());
+    const pool = same.length ? same : ts;
+    if (!pool.length) return -1;
+    return pool.sort((a, b) => dist(a.c, f.color) - dist(b.c, f.color))[0].idx;
+  });
+}
+
+function openPrintDialog({ serverFile, sdPath }) {
+  // for files on the printer, reuse metadata of a server copy with the same name if we have one
+  const name = serverFile ? serverFile.name : sdPath.split('/').pop();
+  const meta = serverFile || S.files.find((f) => f.name === name);
+  const plates = meta ? meta.plates.filter((p) => p.sliced) : [];
+  const allPlates = meta ? meta.plates : [];
+  let plate = plates.length ? plates[0].index : 1;
+  const st = S.settings || {};
+  const ts = trays().filter((t) => t.p);
+  $('#dlgTitle').textContent = serverFile ? 'Chép vào máy in & in' : 'In file trên thẻ nhớ';
+
+  const render = () => {
+    const pl = allPlates.find((p) => p.index === plate) || { filaments: [] };
+    const fil = pl.filaments || [];
+    const map = autoMapping(fil);
+    const trayOpts = (sel) => ts.map((t) => `<option value="${t.idx}" ${t.idx === sel ? 'selected' : ''}>${t.label} ${esc(t.t)}</option>`).join('');
+    $('#dlgBody').innerHTML = `
+      <p class="small" style="word-break:break-word">${esc(name)}${meta ? ' · ' + mb(meta.size) : ''}</p>
+      ${meta && meta.parseError ? `<div class="warn">Không đọc được nội dung 3mf: ${esc(meta.parseError)}</div>` : ''}
+      ${meta && !plates.length ? '<div class="warn">File này chưa được slice (không có G-code) nên máy in sẽ không in được. Hãy slice trong Bambu Studio rồi "Export plate sliced file".</div>' : ''}
+      ${allPlates.length ? `<div class="plates">${allPlates.map((p) => `<div class="plate ${p.index === plate ? 'sel' : ''} ${p.sliced ? '' : 'dis'}" data-plate="${p.index}">
+          ${meta.thumbs.includes(p.index) ? `<img src="/api/files/${meta.id}/thumb/${p.index}">` : ''}<div>Plate ${p.index}</div>
+          <div class="muted">${p.prediction ? fmtSec(p.prediction) : ''}${p.weight ? ' · ' + p.weight.toFixed(0) + 'g' : ''}</div></div>`).join('')}</div>`
+        : `<label class="small">Plate số</label><input id="plateNum" type="number" min="1" value="${plate}">`}
+      <div class="opt"><span>Dùng AMS</span><input type="checkbox" id="oAms" ${ts.length ? 'checked' : ''} ${ts.length ? '' : 'disabled'}></div>
+      <div id="mapBox">${fil.length ? fil.map((f, i) => `<div class="fil"><span class="sw" style="background:${esc(f.color)}"></span><span class="small">${esc(f.type)} ${f.used_g ? f.used_g.toFixed(1) + 'g' : ''}</span>
+          <select class="sel" data-fid="${f.id}">${trayOpts(map[i])}</select></div>`).join('')
+        : (ts.length ? `<label class="small">Khay AMS cho từng màu (theo thứ tự filament trong file)</label><input id="mapText" value="${ts[0].idx}" placeholder="vd: 0,1">` : '')}</div>
+      <div class="opt"><span>Cân bằng bàn (bed leveling)</span><input type="checkbox" id="oLevel" ${st.defaultBedLeveling ? 'checked' : ''}></div>
+      <div class="opt"><span>Timelapse</span><input type="checkbox" id="oTl" ${st.defaultTimelapse ? 'checked' : ''}></div>
+      <div class="opt"><span>Hiệu chỉnh lưu lượng (flow)</span><input type="checkbox" id="oFlow" ${st.defaultFlowCali ? 'checked' : ''}></div>
+      <div class="opt"><span>Hiệu chỉnh rung (vibration)</span><input type="checkbox" id="oVib" ${st.defaultVibrationCali ? 'checked' : ''}></div>
+      <div class="row gap" style="margin-top:14px">
+        ${serverFile ? `<button class="btn" id="dCopy">Chỉ chép vào máy in</button><button class="btn primary" id="dPrint">Chép & in ngay</button>`
+          : `<button class="btn primary" id="dPrint">In ngay</button>`}
+      </div>`;
+    $('#dlgBody').querySelectorAll('[data-plate]').forEach((el) => (el.onclick = () => {
+      const p = allPlates.find((x) => x.index === +el.dataset.plate);
+      if (p && p.sliced) { plate = p.index; render(); }
+    }));
+    const options = () => {
+      let mapping = [];
+      const sels = [...$('#dlgBody').querySelectorAll('select[data-fid]')];
+      if (sels.length) {
+        const maxId = Math.max(...sels.map((s) => +s.dataset.fid));
+        mapping = Array(maxId).fill(-1);
+        sels.forEach((s) => (mapping[+s.dataset.fid - 1] = +s.value));
+      } else if ($('#mapText')) mapping = $('#mapText').value.split(',').map((x) => parseInt(x.trim(), 10)).filter((x) => !isNaN(x));
+      return { useAms: $('#oAms').checked, amsMapping: mapping, bedLeveling: $('#oLevel').checked, timelapse: $('#oTl').checked,
+        flowCali: $('#oFlow').checked, vibrationCali: $('#oVib').checked };
+    };
+    const plateNo = () => ($('#plateNum') ? +$('#plateNum').value || 1 : plate);
+    if ($('#dCopy')) $('#dCopy').onclick = act(async () => {
+      await api(`/api/files/${serverFile.id}/send`, { method: 'POST', body: { print: false } });
+      closeDlg(); toast('Đang chép vào máy in…'); document.querySelector('nav [data-tab=print]').click();
+    });
+    $('#dPrint').onclick = act(async () => {
+      if (serverFile) {
+        await api(`/api/files/${serverFile.id}/send`, { method: 'POST', body: { print: true, plate: plateNo(), options: options() } });
+        closeDlg(); toast('Đang chép vào máy in, sẽ tự in khi xong…', 4000); document.querySelector('nav [data-tab=print]').click();
+      } else {
+        await api('/api/printer/print', { method: 'POST', body: { path: sdPath, plate: plateNo(), options: options() } });
+        closeDlg(); toast('Đã gửi lệnh in ✓'); document.querySelector('nav [data-tab=status]').click();
+      }
+    });
+  };
+  render();
+  $('#dlg').classList.remove('hidden');
+}
+function closeDlg() { $('#dlg').classList.add('hidden'); }
+$('#dlgClose').onclick = closeDlg;
+$('#dlg').onclick = (e) => { if (e.target.id === 'dlg') closeDlg(); };
+
+// ------------------------------------------------------------ printer storage
+const loadSd = act(async () => {
+  $('#sdInfo').textContent = 'Đang đọc thẻ nhớ qua ESP32…';
+  await api('/api/printer/ls', { method: 'POST', body: { path: $('#sdPath').value } });
+});
+$('#btnLs').onclick = loadSd;
+$('#sdPath').onchange = () => (S.printerFiles[$('#sdPath').value] ? renderSd() : loadSd());
+
+function renderSd() {
+  const dir = $('#sdPath').value;
+  const d = S.printerFiles[dir];
+  if (!d) { $('#sdList').innerHTML = ''; return; }
+  const items = d.items.filter((x) => !x.d).sort((a, b) => a.n.localeCompare(b.n));
+  const total = items.reduce((s, x) => s + x.s, 0);
+  $('#sdInfo').textContent = `${items.length} file · ${mb(total)} · cập nhật ${new Date(d.at).toLocaleTimeString('vi-VN')}`;
+  $('#sdList').innerHTML = items.map((x, i) => {
+    const meta = S.files.find((f) => f.name === x.n);
+    return `<div class="it">${meta && meta.thumbs.length ? `<img src="/api/files/${meta.id}/thumb/${meta.thumbs[0]}">` : ''}
+      <div class="nm">${esc(x.n)}<small>${mb(x.s)} · ${esc(x.m)}</small></div>
+      ${/\.3mf$/i.test(x.n) ? `<button class="btn small" data-i="${i}" data-a="print">In</button>` : ''}
+      <button class="btn small" data-i="${i}" data-a="rm">✕</button></div>`;
+  }).join('') || '<p class="muted small">Trống</p>';
+  const full = (x) => (dir === '/' ? '/' : dir + '/') + x.n;
+  $('#sdList').querySelectorAll('button').forEach((b) => (b.onclick = act(async () => {
+    const x = items[+b.dataset.i];
+    if (b.dataset.a === 'print') openPrintDialog({ sdPath: full(x) });
+    else if (confirm('Xoá "' + x.n + '" khỏi thẻ nhớ máy in?')) { await api('/api/printer/rm', { method: 'POST', body: { path: full(x) } }); toast('Đã xoá'); }
+  })));
+}
+
+// ------------------------------------------------------------ device / log / settings
+function renderDevice() {
+  const d = S.device || {}, h = d.hello || {}, p = S.status || {};
+  $('#devInfo').innerHTML = `ESP32: <b>${d.online ? 'online' : 'offline'}</b>${d.online ? ` từ ${new Date(d.connectedAt).toLocaleString('vi-VN')}` : ''}<br>
+    Firmware ${esc(h.fw || '?')} · IP LAN ${esc(h.ip || '?')} · RAM trống ${p.heap ? Math.round(p.heap / 1024) + ' KB' : '?'} · WiFi ${p.rssi ?? '?'} dBm<br>
+    Máy in ${esc(h.sn || '')} @ ${esc(h.pip || '')} · thẻ nhớ ${p.sd ? 'có' : 'không'} · đầu phun ${p.nd || '?'} mm`;
+  if (S.settings.urlMode) $('#urlMode').value = S.settings.urlMode;
+}
+function renderLog() {
+  $('#log').innerHTML = S.log.slice().reverse().map((l) => `<div class="${l.level}">${new Date(l.at).toLocaleTimeString('vi-VN')} ${esc(l.text)}</div>`).join('');
+}
+$('#urlMode').onchange = act(() => api('/api/settings', { method: 'POST', body: { urlMode: $('#urlMode').value } }));
+$('#btnRefresh').onclick = act(() => api('/api/printer/cmd', { method: 'POST', body: { action: 'refresh' } }));
+$('#btnReboot').onclick = act(async () => { if (confirm('Khởi động lại ESP32?')) await api('/api/device/reboot', { method: 'POST' }); });
+$('#btnRaw').onclick = act(async () => { await api('/api/printer/raw', { method: 'POST', body: { payload: JSON.parse($('#raw').value) } }); toast('Đã gửi'); });
+$('#btnGcode').onclick = act(async () => { await api('/api/printer/cmd', { method: 'POST', body: { action: 'gcode', line: $('#gcodeLine').value } }); toast('Đã gửi'); });
+$('#btnLogout').onclick = act(async () => { await api('/api/logout'); location.reload(); });
+
+// ------------------------------------------------------------ camera
+function renderCam() {
+  const s = S.snapshot;
+  if (!s) return;
+  $('#camImg').src = '/api/snapshot.jpg?t=' + s.at;
+  $('#camMsg').textContent = '';
+  const age = Math.round((Date.now() - s.at) / 1000);
+  $('#camTime').textContent = new Date(s.at).toLocaleTimeString('vi-VN') + (age > 120 ? ` (${Math.round(age / 60)} phút trước)` : '');
+}
+let snapBusy = false;
+async function snap(quiet) {
+  if (snapBusy) return;
+  snapBusy = true;
+  $('.camBox').classList.add('busy'); $('#btnSnap').disabled = true;
+  try { S.snapshot = await api('/api/snapshot', { method: 'POST' }); renderCam(); }
+  catch (e) { if (!quiet) toast('⚠ ' + e.message, 4500); }
+  finally { snapBusy = false; $('.camBox').classList.remove('busy'); $('#btnSnap').disabled = false; }
+}
+$('#btnSnap').onclick = () => snap(false);
+$('#camImg').onclick = () => window.open($('#camImg').src, '_blank');
+setInterval(() => {
+  if ($('#camAuto').checked && !document.hidden && !$('#tab-status').classList.contains('hidden') && S.device.online) snap(true);
+}, 30000);
+
+// ------------------------------------------------------------ firmware (OTA)
+function renderFw(f) {
+  if (f) S.fw = f;
+  const st = S.fw && S.fw.stored, cur = (S.device.hello || {}).fw;
+  $('#fwCur').textContent = cur ? 'đang chạy ' + cur : '';
+  $('#fwInfo').innerHTML = st ? `Trên server: <b>${esc(st.version)}</b> · ${Math.round(st.size / 1024)} KB · build ${esc(st.built)}${cur === st.version ? ' · <span style="color:#22c55e">đã cài</span>' : ''}`
+    : 'Chưa có firmware nào trên server.';
+  const job = S.jobs.find((j) => j.type === 'ota');
+  const running = job && job.status === 'running';
+  $('#fwInstall').disabled = !st || running || !S.device.online;
+  const box = $('#fwProg');
+  if (job && (running || Date.now() - job.updatedAt < 60000)) {
+    box.classList.remove('hidden');
+    const pr = job.progress && job.progress.size ? job.progress.done / job.progress.size * 100 : 0;
+    box.firstElementChild.style.width = pr + '%';
+    box.lastElementChild.textContent = job.status === 'error' ? '⚠ ' + job.err : job.status === 'done' ? '✓ ' + job.phase : `${pr.toFixed(0)}% · ${job.phase || ''}`;
+  } else box.classList.add('hidden');
+}
+$('#fwFile').onchange = act(async () => {
+  const f = $('#fwFile').files[0];
+  if (!f) return;
+  const r = await fetch('/api/firmware', { method: 'PUT', body: f, credentials: 'same-origin' });
+  const j = await r.json();
+  $('#fwFile').value = '';
+  if (!r.ok) throw new Error(j.error);
+  renderFw({ stored: j });
+  toast(`✓ Đã tải firmware ${j.version} lên server`);
+});
+$('#fwInstall').onclick = act(async () => {
+  const v = S.fw.stored.version;
+  if (!confirm(`Cập nhật ESP32 lên firmware ${v}?\n\nESP32 sẽ khởi động lại. Nếu bản mới không kết nối được server trong 5 phút, nó tự quay về bản cũ.`)) return;
+  await api('/api/firmware/install', { method: 'POST' });
+});
+
+// ------------------------------------------------------------ telegram
+const TG_EVENTS = { start: 'Bắt đầu in', finish: 'In xong', failed: 'In lỗi / bị dừng', pause: 'Tạm dừng (hết nhựa, lỗi…)', resume: 'Tiếp tục in',
+  hms: 'Cảnh báo HMS', offline: 'Mất kết nối ESP32 / máy in', upload: 'Chép file vào máy in' };
+function renderTg(c) {
+  if (!c) return;
+  S.tg = c;
+  $('#tgState').textContent = c.hasToken ? (c.chatId ? `✓ đã liên kết${c.botName ? ' @' + c.botName : ''}` : 'chưa liên kết chat') : 'chưa cấu hình';
+  $('#tgState').style.color = c.hasToken && c.chatId ? '#22c55e' : '';
+  $('#tgToken').placeholder = c.hasToken ? `Token hiện tại ${c.tokenHint} (nhập để đổi)` : 'Bot token, vd 123456789:AAH...';
+  $('#tgEvents').innerHTML = `<div class="opt"><span><b>Bật thông báo</b></span><input type="checkbox" data-tg="enabled" ${c.enabled ? 'checked' : ''}></div>` +
+    Object.entries(TG_EVENTS).map(([k, v]) => `<div class="opt"><span>${v}</span><input type="checkbox" data-ev="${k}" ${c.events[k] ? 'checked' : ''}></div>`).join('');
+  $('#tgEvents').querySelectorAll('input').forEach((el) => (el.onchange = act(async () => {
+    const body = el.dataset.tg ? { enabled: el.checked } : { events: { [el.dataset.ev]: el.checked } };
+    renderTg(await api('/api/telegram', { method: 'POST', body }));
+  })));
+}
+$('#tgSave').onclick = act(async () => {
+  const token = $('#tgToken').value.trim();
+  if (!token) return toast('Hãy dán token của bot');
+  renderTg(await api('/api/telegram', { method: 'POST', body: { token } }));
+  $('#tgToken').value = '';
+  toast('✓ Đã lưu token. Giờ mở bot, bấm Start rồi bấm "Liên kết chat".', 5000);
+});
+$('#tgDetect').onclick = act(async () => {
+  const r = await api('/api/telegram/detect', { method: 'POST' });
+  renderTg(r.cfg);
+  toast(`✓ Đã liên kết với ${r.name || 'chat ' + r.chatId}`, 4000);
+});
+$('#tgTest').onclick = act(async () => { await api('/api/telegram/test', { method: 'POST' }); toast('✓ Đã gửi thông báo thử'); });
+
+function renderAll() { renderStatus(); renderJobs(); renderServerFiles(); renderSd(); renderDevice(); renderLog(); renderCam(); renderFw(); }
+setInterval(() => { if (S.status) renderStatus(); }, 30000);
+start();

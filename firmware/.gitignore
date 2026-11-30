@@ -1,0 +1,5 @@
+.pio/
+sdkconfig.p2s_bridge
+main/secrets.h
+managed_components/
+dependencies.lock

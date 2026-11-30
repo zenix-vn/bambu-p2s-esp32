@@ -1,0 +1,16 @@
+{
+  "name": "p2s-bridge-server",
+  "version": "1.0.0",
+  "description": "Internet server for the ESP32 P2S Bridge: printer status, .3mf upload and remote printing",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
