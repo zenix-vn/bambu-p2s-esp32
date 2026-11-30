@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
@@ -39,11 +40,13 @@ fun LoginScreen(vm: AppViewModel) {
         contentAlignment = Alignment.Center,
     ) {
         Column(Modifier.widthIn(max = 420.dp).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(
-                Modifier.size(88.dp).clip(RoundedCornerShape(28.dp))
-                    .background(Brush.linearGradient(listOf(P2SColors.AccentDeep, Color(0xFF6366F1)))),
-                contentAlignment = Alignment.Center,
-            ) { Icon(Icons.Rounded.Print, null, tint = Color.White, modifier = Modifier.size(46.dp)) }
+            // app logo (same artwork as the launcher icon; the central 2/3 is the design)
+            androidx.compose.foundation.Image(
+                androidx.compose.ui.res.painterResource(vn.zenix.p2sbridge.R.drawable.ic_launcher_art), null,
+                Modifier.size(104.dp).clip(RoundedCornerShape(30.dp))
+                    .graphicsLayer(scaleX = 1.5f, scaleY = 1.5f),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            )
             Spacer(Modifier.height(20.dp))
             Text("P2S Bridge", style = MaterialTheme.typography.displaySmall)
             Text("Điều khiển máy in Bambu Lab P2S từ xa", style = MaterialTheme.typography.bodyMedium, color = P2SColors.Muted)
