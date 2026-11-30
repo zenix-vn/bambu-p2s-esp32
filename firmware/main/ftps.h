@@ -15,4 +15,5 @@ int ftps_data_begin(ftps_t *f, const char *cmd);
 int ftps_data_write(ftps_t *f, const uint8_t *buf, int len);   // returns len or <0
 int ftps_data_read(ftps_t *f, uint8_t *buf, int len);          // returns bytes, 0 = EOF, <0 error
 int ftps_data_end(ftps_t *f);                                  // closes data, waits for 226. 0 = ok
+int ftps_data_abort(ftps_t *f);                                // stop a partial read early
 int ftps_cmd(ftps_t *f, const char *cmd);                      // simple command, returns reply code

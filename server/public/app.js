@@ -1,5 +1,6 @@
 'use strict';
 const $ = (s) => document.querySelector(s);
+const ic = (n) => `<svg class="ic"><use href="/icons.svg#${n}"/></svg>`;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const S = { device: {}, status: null, jobs: [], files: [], printerFiles: {}, log: [], settings: {} };
 let ws, wsTimer;
@@ -17,7 +18,7 @@ function toast(msg, ms = 3000) {
   const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), ms);
 }
-const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast('⚠ ' + e.message, 4500); } };
+const act = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, 4500); } };
 const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
 const fmtMin = (m) => (m > 0 ? (m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`) : '—');
 const fmtSec = (s) => fmtMin(Math.round(s / 60));
@@ -56,12 +57,13 @@ function connectWs() {
         const i = S.jobs.findIndex((j) => j.id === m.job.id);
         if (i >= 0) S.jobs[i] = m.job; else S.jobs.unshift(m.job);
         renderJobs(); renderFw();
-        if (m.job.status === 'done' && m.job.phase) toast('✓ ' + m.job.title + ' — ' + m.job.phase);
-        if (m.job.status === 'error') toast('⚠ ' + m.job.title + ': ' + m.job.err, 5000);
+        if (m.job.status === 'done' && m.job.phase) toast('' + m.job.title + ' — ' + m.job.phase);
+        if (m.job.status === 'error') toast(m.job.title + ': ' + m.job.err, 5000);
         break;
       }
       case 'log': S.log.push(m.line); if (S.log.length > 200) S.log.shift(); renderLog(); break;
       case 'files': S.printerFiles[m.path] = { items: m.items, at: m.at }; renderSd(); break;
+      case 'pmeta': S.pmeta = S.pmeta || {}; if (m.meta) S.pmeta[m.path] = m.meta; else delete S.pmeta[m.path]; renderSd(); renderQueue(); break;
       case 'files_server': S.files = m.files; renderServerFiles(); break;
       case 'settings': S.settings = m.settings; renderDevice(); renderSettings(); break;
       case 'queue': S.queue = m.queue; renderQueue(); break;
@@ -76,7 +78,7 @@ function connectWs() {
 document.querySelectorAll('nav button').forEach((b) => (b.onclick = () => {
   document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== 'tab-' + b.dataset.tab));
-  if (b.dataset.tab === 'sd' && !S.printerFiles[$('#sdPath').value]) loadSd();
+  if (b.dataset.tab === 'sd' && !S.printerFiles[sdDir]) loadSd();
   if (b.dataset.tab === 'history') loadHistory();
   if (b.dataset.tab === 'log') loadShares();
 }));
@@ -100,6 +102,7 @@ function renderStatus() {
   $('#dotPr').classList.toggle('on', devOn && (!!p.online || !!p.paused));
   let [txt, col] = STATES[p.state] || [p.state || '—', '#8a94a6'];
   if (!devOn) [txt, col] = ['ESP32 OFFLINE', '#ef4444'];
+  else if (!S.status) [txt, col] = ['ĐANG TẢI…', '#8a94a6'];
   else if (p.paused) [txt, col] = ['ĐANG CHÉP FILE', '#38bdf8'];
   else if (!p.online) [txt, col] = ['MÁY IN MẤT KẾT NỐI', '#ef4444'];
   const chip = $('#stateChip'); chip.textContent = txt; chip.style.color = col;
@@ -120,8 +123,8 @@ function renderStatus() {
   if (probs.length || p.hms > 0 || p.err) {
     hb.classList.remove('hidden');
     hb.className = 'warn';
-    hb.innerHTML = probs.length ? probs.map((x) => `<div class="prob">⚠ <b>${esc(x.module)}</b>${x.vi ? ' — gợi ý: ' + esc(x.vi) : ''}<i>${esc(x.en || 'Không có mô tả')}</i><code>${esc(x.code)}</code></div>`).join('')
-      : `⚠ Máy in có ${p.hms || 0} cảnh báo HMS — xem trên màn hình máy in.`;
+    hb.innerHTML = probs.length ? probs.map((x) => `<div class="prob">${ic('warn')} <b>${esc(x.module)}</b>${x.vi ? ' — gợi ý: ' + esc(x.vi) : ''}<i>${esc(x.en || 'Không có mô tả')}</i><code>${esc(x.code)}</code></div>`).join('')
+      : `${ic('warn')} Máy in có ${p.hms || 0} cảnh báo HMS — xem trên màn hình máy in.`;
   } else hb.classList.add('hidden');
   // tray list for "load filament"
   const sel = $('#loadTray');
@@ -132,7 +135,7 @@ function renderStatus() {
   $('#btnPause').disabled = p.state !== 'RUNNING';
   $('#btnResume').disabled = p.state !== 'PAUSE';
   $('#btnStop').disabled = !running;
-  $('#btnLight').textContent = p.light ? '💡 Đèn: bật' : '💡 Đèn: tắt';
+  $('#btnLight').innerHTML = ic('bulb') + (p.light ? ' Đèn: bật' : ' Đèn: tắt');
   if (document.activeElement !== $('#speed') && p.spd) $('#speed').value = p.spd;
   $('#fans').textContent = p.fan ? `Quạt làm mát ${p.fan[0]}% · phụ ${p.fan[1]}% · buồng ${p.fan[2]}% · WiFi máy in ${p.wifi} dBm` : '';
   const ams = $('#ams');
@@ -171,12 +174,12 @@ $('#fileInput').onchange = () => {
   xhr.onload = () => {
     box.classList.add('hidden'); $('#fileInput').value = '';
     let j = {}; try { j = JSON.parse(xhr.responseText); } catch {}
-    if (xhr.status !== 200) return toast('⚠ ' + (j.error || 'Tải lên lỗi'), 5000);
+    if (xhr.status !== 200) return toast((j.error || 'Tải lên lỗi'), 5000);
     S.files = [j, ...S.files.filter((x) => x.id !== j.id)];
     renderServerFiles();
     openPrintDialog({ serverFile: j });
   };
-  xhr.onerror = () => { box.classList.add('hidden'); toast('⚠ Mất kết nối khi tải lên', 5000); };
+  xhr.onerror = () => { box.classList.add('hidden'); toast('Mất kết nối khi tải lên', 5000); };
   xhr.send(f);
 };
 
@@ -184,7 +187,7 @@ function renderServerFiles() {
   $('#serverFiles').innerHTML = S.files.length ? S.files.map((f) => `
     <div class="it">${f.thumbs && f.thumbs.length ? `<img src="/api/files/${f.id}/thumb/${f.thumbs[0]}">` : '<img>'}
       <div class="nm">${esc(f.name)}<small>${mb(f.size)} · ${f.plates.filter((p) => p.sliced).length || 0} plate đã slice</small></div>
-      <button class="btn small" data-print="${f.id}">In…</button><button class="btn small" data-del="${f.id}">✕</button></div>`).join('')
+      <button class="btn small" data-print="${f.id}">In…</button><button class="btn small" data-del="${f.id}">${ic('close')}</button></div>`).join('')
     : '<p class="muted small">Chưa có file.</p>';
   $('#serverFiles').querySelectorAll('[data-print]').forEach((b) => (b.onclick = () => openPrintDialog({ serverFile: S.files.find((x) => x.id === b.dataset.print) })));
   $('#serverFiles').querySelectorAll('[data-del]').forEach((b) => (b.onclick = act(async () => {
@@ -224,7 +227,9 @@ function autoMapping(filaments) {
 function openPrintDialog({ serverFile, sdPath }) {
   // for files on the printer, reuse metadata of a server copy with the same name if we have one
   const name = serverFile ? serverFile.name : sdPath.split('/').pop();
-  const meta = serverFile || S.files.find((f) => f.name === name);
+  const pm = sdPath && S.pmeta && S.pmeta[sdPath];
+  const meta = serverFile || (pm ? { ...pm, printer: true } : null) || S.files.find((f) => f.name === name);
+  const thumbUrl = (p) => (meta.printer ? pThumb(sdPath, p) : `/api/files/${meta.id}/thumb/${p}`);
   const plates = meta ? meta.plates.filter((p) => p.sliced) : [];
   const allPlates = meta ? meta.plates : [];
   let plate = plates.length ? plates[0].index : 1;
@@ -238,11 +243,12 @@ function openPrintDialog({ serverFile, sdPath }) {
     const map = autoMapping(fil);
     const trayOpts = (sel) => ts.map((t) => `<option value="${t.idx}" ${t.idx === sel ? 'selected' : ''}>${t.label} ${esc(t.t)}</option>`).join('');
     $('#dlgBody').innerHTML = `
-      <p class="small" style="word-break:break-word">${esc(name)}${meta ? ' · ' + mb(meta.size) : ''}</p>
+      <p class="small" style="word-break:break-word">${esc(name)}${meta && meta.size ? ' · ' + mb(meta.size) : ''}</p>
+      ${sdPath && !meta ? '<p class="small muted">Đang đọc thông tin plate từ máy in…</p>' : ''}
       ${meta && meta.parseError ? `<div class="warn">Không đọc được nội dung 3mf: ${esc(meta.parseError)}</div>` : ''}
       ${meta && !plates.length ? '<div class="warn">File này chưa được slice (không có G-code) nên máy in sẽ không in được. Hãy slice trong Bambu Studio rồi "Export plate sliced file".</div>' : ''}
       ${allPlates.length ? `<div class="plates">${allPlates.map((p) => `<div class="plate ${p.index === plate ? 'sel' : ''} ${p.sliced ? '' : 'dis'}" data-plate="${p.index}">
-          ${meta.thumbs.includes(p.index) ? `<img src="/api/files/${meta.id}/thumb/${p.index}">` : ''}<div>Plate ${p.index}</div>
+          ${meta.thumbs.includes(p.index) ? `<img src="${thumbUrl(p.index)}">` : ''}<div>Plate ${p.index}</div>
           <div class="muted">${p.prediction ? fmtSec(p.prediction) : ''}${p.weight ? ' · ' + p.weight.toFixed(0) + 'g' : ''}</div></div>`).join('')}</div>`
         : `<label class="small">Plate số</label><input id="plateNum" type="number" min="1" value="${plate}">`}
       <div class="opt"><span>Dùng AMS</span><input type="checkbox" id="oAms" ${ts.length ? 'checked' : ''} ${ts.length ? '' : 'disabled'}></div>
@@ -254,8 +260,8 @@ function openPrintDialog({ serverFile, sdPath }) {
       <div class="opt"><span>Hiệu chỉnh lưu lượng (flow)</span><input type="checkbox" id="oFlow" ${st.defaultFlowCali ? 'checked' : ''}></div>
       <div class="opt"><span>Hiệu chỉnh rung (vibration)</span><input type="checkbox" id="oVib" ${st.defaultVibrationCali ? 'checked' : ''}></div>
       <div class="row gap" style="margin-top:14px">
-        ${serverFile ? `<button class="btn" id="dCopy">Chỉ chép vào máy in</button><button class="btn" id="dQueue">＋ Hàng đợi</button><button class="btn primary" id="dPrint">Chép & in ngay</button>`
-          : `<button class="btn primary" id="dPrint">In ngay</button>`}
+        ${serverFile ? `<button class="btn" id="dCopy">Chỉ chép vào máy in</button><button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">Chép & in ngay</button>`
+          : `<button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">In ngay</button>`}
       </div>`;
     $('#dlgBody').querySelectorAll('[data-plate]').forEach((el) => (el.onclick = () => {
       const p = allPlates.find((x) => x.index === +el.dataset.plate);
@@ -274,7 +280,8 @@ function openPrintDialog({ serverFile, sdPath }) {
     };
     const plateNo = () => ($('#plateNum') ? +$('#plateNum').value || 1 : plate);
     if ($('#dQueue')) $('#dQueue').onclick = act(async () => {
-      S.queue = await api('/api/queue', { method: 'POST', body: { fileId: serverFile.id, plate: plateNo(), options: options() } });
+      const body = serverFile ? { fileId: serverFile.id } : { source: 'printer', path: sdPath };
+      S.queue = await api('/api/queue', { method: 'POST', body: { ...body, plate: plateNo(), options: options() } });
       closeDlg(); renderQueue(); toast('Đã thêm vào hàng đợi'); document.querySelector('nav [data-tab=print]').click();
     });
     if ($('#dCopy')) $('#dCopy').onclick = act(async () => {
@@ -287,40 +294,51 @@ function openPrintDialog({ serverFile, sdPath }) {
         closeDlg(); toast('Đang chép vào máy in, sẽ tự in khi xong…', 4000); document.querySelector('nav [data-tab=print]').click();
       } else {
         await api('/api/printer/print', { method: 'POST', body: { path: sdPath, plate: plateNo(), options: options() } });
-        closeDlg(); toast('Đã gửi lệnh in ✓'); document.querySelector('nav [data-tab=status]').click();
+        closeDlg(); toast('Đã gửi lệnh in'); document.querySelector('nav [data-tab=status]').click();
       }
     });
   };
   render();
   $('#dlg').classList.remove('hidden');
+  // no metadata yet for a printer file: ask the server to fetch it first, then re-open
+  if (sdPath && !meta) api('/api/printer/meta?path=' + encodeURIComponent(sdPath)).then((r) => {
+    if (r && r.plates) { S.pmeta = S.pmeta || {}; S.pmeta[sdPath] = r; if (!$('#dlg').classList.contains('hidden')) openPrintDialog({ sdPath }); }
+  }).catch(() => {});
 }
+const pThumb = (path, plate) => `/api/printer/thumb?path=${encodeURIComponent(path)}&plate=${plate}&v=${(S.pmeta && S.pmeta[path] && S.pmeta[path].v) || ''}`;
 function closeDlg() { $('#dlg').classList.add('hidden'); }
 $('#dlgClose').onclick = closeDlg;
 $('#dlg').onclick = (e) => { if (e.target.id === 'dlg') closeDlg(); };
 
 // ------------------------------------------------------------ printer storage
+let sdDir = '/';
 const loadSd = act(async () => {
-  $('#sdInfo').textContent = 'Đang đọc thẻ nhớ qua ESP32…';
-  await api('/api/printer/ls', { method: 'POST', body: { path: $('#sdPath').value } });
+  $('#sdInfo').textContent = 'Đang đọc bộ nhớ máy in qua ESP32…';
+  await api('/api/printer/ls', { method: 'POST', body: { path: sdDir } });
 });
 $('#btnLs').onclick = loadSd;
-$('#sdPath').onchange = () => (S.printerFiles[$('#sdPath').value] ? renderSd() : loadSd());
+const goDir = (d) => { sdDir = d; renderSd(); if (!S.printerFiles[d]) loadSd(); };
+$('#sdUp').onclick = () => { if (sdDir !== '/') goDir(sdDir.slice(0, sdDir.lastIndexOf('/')) || '/'); };
 
 function renderSd() {
-  const dir = $('#sdPath').value;
+  const dir = sdDir;
+  $('#sdDir').textContent = dir === '/' ? '/ (thẻ nhớ)' : dir;
+  $('#sdUp').disabled = dir === '/';
   const d = S.printerFiles[dir];
   if (!d) { $('#sdList').innerHTML = ''; return; }
+  const dirs = d.items.filter((x) => x.d && x.n !== 'System Volume Information').sort((a, b) => a.n.localeCompare(b.n));
   const items = d.items.filter((x) => !x.d).sort((a, b) => a.n.localeCompare(b.n));
   const total = items.reduce((s, x) => s + x.s, 0);
   $('#sdInfo').textContent = `${items.length} file · ${mb(total)} · cập nhật ${new Date(d.at).toLocaleTimeString('vi-VN')}`;
-  $('#sdList').innerHTML = items.map((x, i) => {
-    const meta = S.files.find((f) => f.name === x.n);
-    return `<div class="it">${meta && meta.thumbs.length ? `<img src="/api/files/${meta.id}/thumb/${meta.thumbs[0]}">` : ''}
+  const full = (x) => (dir === '/' ? '/' : dir + '/') + x.n;
+  $('#sdList').innerHTML = dirs.map((x) => `<div class="it dir" data-dir="${esc(full(x))}"><span class="fold">${ic('folder')}</span><div class="nm">${esc(x.n)}<small>Thư mục</small></div></div>`).join('') + items.map((x, i) => {
+    const pm = S.pmeta && S.pmeta[full(x)];
+    return `<div class="it">${pm && pm.thumbs.length ? `<img src="${pThumb(full(x), pm.thumbs[0])}">` : '<img>'}
       <div class="nm">${esc(x.n)}<small>${mb(x.s)} · ${esc(x.m)}</small></div>
       ${/\.3mf$/i.test(x.n) ? `<button class="btn small" data-i="${i}" data-a="print">In</button>` : ''}
-      <button class="btn small" data-i="${i}" data-a="rm">✕</button></div>`;
+      <button class="btn small" data-i="${i}" data-a="rm">${ic('close')}</button></div>`;
   }).join('') || '<p class="muted small">Trống</p>';
-  const full = (x) => (dir === '/' ? '/' : dir + '/') + x.n;
+  $('#sdList').querySelectorAll('[data-dir]').forEach((el) => (el.onclick = () => goDir(el.dataset.dir)));
   $('#sdList').querySelectorAll('button').forEach((b) => (b.onclick = act(async () => {
     const x = items[+b.dataset.i];
     if (b.dataset.a === 'print') openPrintDialog({ sdPath: full(x) });
@@ -361,7 +379,7 @@ async function snap(quiet) {
   snapBusy = true;
   $('.camBox').classList.add('busy'); $('#btnSnap').disabled = true;
   try { S.snapshot = await api('/api/snapshot', { method: 'POST' }); renderCam(); }
-  catch (e) { if (!quiet) toast('⚠ ' + e.message, 4500); }
+  catch (e) { if (!quiet) toast(e.message, 4500); }
   finally { snapBusy = false; $('.camBox').classList.remove('busy'); $('#btnSnap').disabled = false; }
 }
 $('#btnSnap').onclick = () => snap(false);
@@ -397,7 +415,7 @@ async function loadHistory() {
   const h = await api('/api/history').catch(() => null);
   if (!h) return;
   const card = (title, s) => `<div class="card stat2"><span class="muted small">${title}</span><div class="big">${s.prints} lần in</div>
-    <div class="sub">✓ ${s.ok} thành công · ✕ ${s.failed} lỗi (${s.successRate}%)<br>⏱ ${s.hours} giờ · 🧵 ${s.grams} g<br>💰 ${fmtVnd(s.cost)}</div></div>`;
+    <div class="sub">${ic('check')} ${s.ok} thành công · ${s.failed} lỗi (${s.successRate}%)<br>${ic('clock')} ${s.hours} giờ · ${ic('spool')} ${s.grams} g<br>${ic('coins')} ${fmtVnd(s.cost)}</div></div>`;
   $('#statCards').innerHTML = card('Tháng này', h.stats.month) + card('Tổng cộng', h.stats.all);
   // single-series bar chart: prints per month (+ tooltip and table view)
   const max = Math.max(1, ...h.stats.months.map((m) => m.prints));
@@ -410,8 +428,8 @@ async function loadHistory() {
   const cur = h.stats.current;
   $('#histList').innerHTML = (cur ? `<div class="it">${cur.hasThumb ? `<img src="/api/files/${cur.fileId}/thumb/${cur.plate}">` : '<img>'}<div class="nm">${esc(cur.task)}<small><span class="res" style="color:#38bdf8">Đang in</span> · bắt đầu ${new Date(cur.startAt).toLocaleString('vi-VN')}</small></div></div>` : '') +
     (h.items.map((x) => `<div class="it">${x.hasThumb ? `<img src="/api/files/${x.fileId}/thumb/${x.plate}" onerror="this.removeAttribute('src')">` : '<img>'}
-      <div class="nm">${esc(x.task)}<small><span class="res ${x.result}">${x.result === 'ok' ? '✓ Xong' : '✕ Lỗi ' + x.pct + '%'}</span> · ${fmtMin(x.minutes)}${x.usedG ? ' · ' + x.usedG + ' g' : ''} · ${new Date(x.endAt).toLocaleString('vi-VN')}</small></div>
-      <button class="btn small" data-hdel="${x.id}">✕</button></div>`).join('') || (cur ? '' : '<p class="muted small">Chưa có lần in nào được ghi lại. Lịch sử bắt đầu từ lần in tiếp theo.</p>'));
+      <div class="nm">${esc(x.task)}<small><span class="res ${x.result}">${x.result === 'ok' ? 'Xong' : 'Lỗi ' + x.pct + '%'}</span> · ${fmtMin(x.minutes)}${x.usedG ? ' · ' + x.usedG + ' g' : ''} · ${new Date(x.endAt).toLocaleString('vi-VN')}</small></div>
+      <button class="btn small" data-hdel="${x.id}">${ic('close')}</button></div>`).join('') || (cur ? '' : '<p class="muted small">Chưa có lần in nào được ghi lại. Lịch sử bắt đầu từ lần in tiếp theo.</p>'));
   $('#histList').querySelectorAll('[data-hdel]').forEach((b) => (b.onclick = act(async () => {
     if (confirm('Xoá mục này khỏi lịch sử?')) { await api('/api/history/' + b.dataset.hdel, { method: 'DELETE' }); loadHistory(); }
   })));
@@ -424,11 +442,14 @@ function renderQueue() {
   $('#qPaused').checked = !!q.paused;
   $('#qWait').classList.toggle('hidden', !q.waitingClear || !q.items.length);
   $('#queueList').innerHTML = q.items.length ? q.items.map((x, i) => {
-    const f = S.files.find((y) => y.id === x.fileId);
-    return `<div class="it">${f && f.thumbs.length ? `<img src="/api/files/${f.id}/thumb/${f.thumbs.includes(x.plate) ? x.plate : f.thumbs[0]}">` : '<img>'}
-      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? ' · ' + mb(f.size) : ' · ⚠ file đã bị xoá'}${x.harvest ? (x.harvest.ok ? ' · 🧹 tự gạt được' : ' · ✋ dọn tay: ' + esc(x.harvest.reason)) : ''}</small></div>
-      ${i ? `<button class="btn small" data-qup="${x.id}">↑</button>` : ''}<button class="btn small" data-qdel="${x.id}">✕</button></div>`;
-  }).join('') : '<p class="muted small">Hàng đợi trống. Thêm file bằng nút "＋ Hàng đợi" khi mở file để in.</p>';
+    const f = x.source === 'printer'
+      ? (S.pmeta && S.pmeta[x.path] ? { size: 0, thumbs: S.pmeta[x.path].thumbs, printer: true } : { size: 0, thumbs: [], printer: true })
+      : S.files.find((y) => y.id === x.fileId);
+    const tp = f && f.thumbs.length ? (f.thumbs.includes(x.plate) ? x.plate : f.thumbs[0]) : null;
+    return `<div class="it">${tp ? `<img src="${f.printer ? pThumb(x.path, tp) : `/api/files/${f.id}/thumb/${tp}`}">` : '<img>'}
+      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? (f.printer ? ' · trong máy in' : ' · ' + mb(f.size)) : ' · file đã bị xoá'}${x.harvest ? (x.harvest.ok ? ' · ' + ic('sweep') + ' tự gạt được' : ' · ' + ic('hand') + ' dọn tay: ' + esc(x.harvest.reason)) : ''}</small></div>
+      ${i ? `<button class="btn small" data-qup="${x.id}">${ic('up')}</button>` : ''}<button class="btn small" data-qdel="${x.id}">${ic('close')}</button></div>`;
+  }).join('') : '<p class="muted small">Hàng đợi trống. Thêm file bằng nút "Hàng đợi" khi mở file để in.</p>';
   $('#queueList').querySelectorAll('[data-qdel]').forEach((b) => (b.onclick = act(async () => { S.queue = await api('/api/queue/' + b.dataset.qdel, { method: 'DELETE' }); renderQueue(); })));
   $('#queueList').querySelectorAll('[data-qup]').forEach((b) => (b.onclick = act(async () => { S.queue = await api(`/api/queue/${b.dataset.qup}/up`, { method: 'POST' }); renderQueue(); })));
 }
@@ -438,7 +459,7 @@ setInterval(() => {
   const box = $('#qAuto');
   if (q.autoAt && q.autoAt > Date.now() && !q.paused) {
     box.classList.remove('hidden');
-    box.innerHTML = `🧹 Đã gạt sản phẩm. File kế tiếp tự in sau <b>${Math.ceil((q.autoAt - Date.now()) / 1000)}</b> giây. <button class="btn small" id="qStop">⛔ Dừng</button>`;
+    box.innerHTML = `${ic('sweep')} Đã gạt sản phẩm. File kế tiếp tự in sau <b>${Math.ceil((q.autoAt - Date.now()) / 1000)}</b> giây. <button class="btn small" id="qStop">${ic('stop')} Dừng</button>`;
     $('#qStop').onclick = act(async () => { S.queue = await api('/api/queue/pause', { method: 'POST', body: { paused: true } }); renderQueue(); });
   } else box.classList.add('hidden');
 }, 1000);
@@ -528,7 +549,7 @@ function renderFw(f) {
     box.classList.remove('hidden');
     const pr = job.progress && job.progress.size ? job.progress.done / job.progress.size * 100 : 0;
     box.firstElementChild.style.width = pr + '%';
-    box.lastElementChild.textContent = job.status === 'error' ? '⚠ ' + job.err : job.status === 'done' ? '✓ ' + job.phase : `${pr.toFixed(0)}% · ${job.phase || ''}`;
+    box.lastElementChild.textContent = job.status === 'error' ? 'Lỗi: ' + job.err : job.status === 'done' ? job.phase : `${pr.toFixed(0)}% · ${job.phase || ''}`;
   } else box.classList.add('hidden');
 }
 $('#fwFile').onchange = act(async () => {
@@ -539,7 +560,7 @@ $('#fwFile').onchange = act(async () => {
   $('#fwFile').value = '';
   if (!r.ok) throw new Error(j.error);
   renderFw({ stored: j });
-  toast(`✓ Đã tải firmware ${j.version} lên server`);
+  toast(`Đã tải firmware ${j.version} lên server`);
 });
 $('#fwInstall').onclick = act(async () => {
   const v = S.fw.stored.version;
@@ -553,7 +574,7 @@ const TG_EVENTS = { start: 'Bắt đầu in', finish: 'In xong', failed: 'In l�
 function renderTg(c) {
   if (!c) return;
   S.tg = c;
-  $('#tgState').textContent = c.hasToken ? (c.chatId ? `✓ đã liên kết${c.botName ? ' @' + c.botName : ''}` : 'chưa liên kết chat') : 'chưa cấu hình';
+  $('#tgState').textContent = c.hasToken ? (c.chatId ? `đã liên kết${c.botName ? ' @' + c.botName : ''}` : 'chưa liên kết chat') : 'chưa cấu hình';
   $('#tgState').style.color = c.hasToken && c.chatId ? '#22c55e' : '';
   $('#tgToken').placeholder = c.hasToken ? `Token hiện tại ${c.tokenHint} (nhập để đổi)` : 'Bot token, vd 123456789:AAH...';
   $('#tgEvents').innerHTML = `<div class="opt"><span><b>Bật thông báo</b></span><input type="checkbox" data-tg="enabled" ${c.enabled ? 'checked' : ''}></div>` +
@@ -568,14 +589,14 @@ $('#tgSave').onclick = act(async () => {
   if (!token) return toast('Hãy dán token của bot');
   renderTg(await api('/api/telegram', { method: 'POST', body: { token } }));
   $('#tgToken').value = '';
-  toast('✓ Đã lưu token. Giờ mở bot, bấm Start rồi bấm "Liên kết chat".', 5000);
+  toast('Đã lưu token. Giờ mở bot, bấm Start rồi bấm "Liên kết chat".', 5000);
 });
 $('#tgDetect').onclick = act(async () => {
   const r = await api('/api/telegram/detect', { method: 'POST' });
   renderTg(r.cfg);
-  toast(`✓ Đã liên kết với ${r.name || 'chat ' + r.chatId}`, 4000);
+  toast(`Đã liên kết với ${r.name || 'chat ' + r.chatId}`, 4000);
 });
-$('#tgTest').onclick = act(async () => { await api('/api/telegram/test', { method: 'POST' }); toast('✓ Đã gửi thông báo thử'); });
+$('#tgTest').onclick = act(async () => { await api('/api/telegram/test', { method: 'POST' }); toast('Đã gửi thông báo thử'); });
 
 function renderAll() { renderStatus(); renderJobs(); renderServerFiles(); renderSd(); renderDevice(); renderLog(); renderCam(); renderFw(); renderQueue(); renderSettings(); }
 setInterval(() => { if (S.status) renderStatus(); }, 30000);

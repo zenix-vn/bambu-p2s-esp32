@@ -239,6 +239,14 @@ int ftps_data_read(ftps_t *f, uint8_t *buf, int len)
     }
 }
 
+// Stop a transfer early (partial read): drop the data channel, swallow the 426/226 reply.
+int ftps_data_abort(ftps_t *f)
+{
+    tls_close(&f->data, false);
+    int code = read_reply(f);
+    return code > 0 ? 0 : -1;
+}
+
 int ftps_data_end(ftps_t *f)
 {
     tls_close(&f->data, true);

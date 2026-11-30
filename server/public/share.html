@@ -25,9 +25,9 @@
     <div id="probs"></div>
   </div>
   <div class="card cam">
-    <div class="row between"><b>📷 Camera</b><span id="camTime" class="small muted"></span></div>
+    <div class="row between"><b class="hd"><svg class="ic"><use href="/icons.svg#camera"/></svg> Camera</b><span id="camTime" class="small muted"></span></div>
     <div class="camBox"><img id="camImg" alt=""><span id="camMsg" class="muted small">Chưa có ảnh</span></div>
-    <div class="row gap"><button class="btn primary" id="snap">📷 Chụp ảnh mới</button></div>
+    <div class="row gap"><button class="btn primary" id="snap"><svg class="ic"><use href="/icons.svg#camera"/></svg> Chụp ảnh mới</button></div>
   </div>
   <div class="grid3">
     <div class="card stat"><span class="muted">Đầu phun</span><b id="noz">—</b></div>
@@ -40,6 +40,7 @@
 <script>
 'use strict';
 const $ = (s) => document.querySelector(s);
+const ic = (n) => `<svg class="ic"><use href="/icons.svg#${n}"/></svg>`;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const token = location.pathname.split('/').pop();
 const base = '/api/share/' + token;
@@ -64,7 +65,7 @@ async function load() {
   $('#noz').textContent = p.noz !== undefined ? `${Math.round(p.noz)}° / ${p.nozT}°` : '—';
   $('#bed').textContent = p.bed !== undefined ? `${Math.round(p.bed)}° / ${p.bedT}°` : '—';
   $('#cham').textContent = p.cham !== undefined ? `${p.cham}°` : '—';
-  $('#probs').innerHTML = (p.problems || []).map((x) => `<div class="prob">⚠ <b>${esc(x.module)}</b>${x.vi ? ' — ' + esc(x.vi) : ''}<i>${esc(x.en)}</i></div>`).join('');
+  $('#probs').innerHTML = (p.problems || []).map((x) => `<div class="prob">${ic('warn')} <b>${esc(x.module)}</b>${x.vi ? ' — ' + esc(x.vi) : ''}<i>${esc(x.en)}</i></div>`).join('');
   if (d.snapshot && d.snapshot.at !== lastSnap) {
     lastSnap = d.snapshot.at;
     $('#camImg').src = base + '/snapshot.jpg?t=' + lastSnap;
@@ -77,7 +78,7 @@ $('#snap').onclick = async () => {
   try {
     const r = await fetch(base + '/snap', { method: 'POST' });
     const j = await r.json();
-    if (!r.ok) toast('⚠ ' + j.error); else await load();
+    if (!r.ok) toast(j.error); else await load();
   } finally { $('#snap').disabled = false; $('.camBox').classList.remove('busy'); }
 };
 $('#camImg').onclick = () => window.open($('#camImg').src, '_blank');

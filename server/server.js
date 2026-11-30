@@ -14,6 +14,7 @@ const { Notifier } = require('./lib/notifier');
 const { Hms } = require('./lib/hms');
 const { History } = require('./lib/history');
 const harvest = require('./lib/harvest');
+const { PrinterMeta } = require('./lib/printermeta');
 
 // ---------------------------------------------------------------- config
 const PORT = +process.env.PORT || 8460;
@@ -275,6 +276,21 @@ function queueGo() {
   if (!p || !p.online || !IDLE_STATES.includes(p.state)) throw new Error('Máy in chưa rảnh');
   if (uploadBusy()) throw new Error('Đang có file khác được chép');
   const e = q.items[0];
+  if (e.source === 'printer') {
+    // file already on the printer: just send the print command
+    const i = e.path.lastIndexOf('/');
+    q.items.shift();
+    q.waitingClear = false; q.paused = false; q.autoAt = 0;
+    q.current = { name: e.name, harvest: false, at: now() };
+    queueStarting = now();
+    saveQueue();
+    log(`Hàng đợi: in "${e.path}" từ bộ nhớ máy in`);
+    sendMqtt(printPayload(e.name, i > 0 ? e.path.slice(0, i) : '/', e.plate, e.options || {})).catch((err) => {
+      q.items.unshift(e); q.paused = true; q.current = null; queueStarting = null; saveQueue();
+      tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\nGửi lệnh in lỗi: ${escHtml(err.message)}`).catch(() => {});
+    });
+    return { printerName: e.name, id: e.id };
+  }
   const meta = fileMeta(e.fileId);
   if (!meta) { q.items.shift(); saveQueue(); throw new Error('File không còn trên server, đã bỏ khỏi hàng đợi'); }
   let filePath = null, size = 0, harvested = false;
@@ -353,6 +369,26 @@ function onStatusExtras(p) {
   }
   queueTick(p);
 }
+
+// ---------------------------------------------------------------- printer file thumbnails
+let getRx = null;      // { id, idx, parts[] } while the device streams ranges of a printer file
+let binTarget = null;  // which receiver the next binary frames belong to
+async function deviceGet(filePath, ranges) {
+  const id = uid();
+  getRx = { id, idx: -1, parts: ranges.map(() => []) };
+  try {
+    const r = await deviceRequest({ t: 'get', id, path: filePath, ranges }, 90000);
+    if (!r.ok) throw new Error(r.err || 'đọc file lỗi');
+    return getRx.parts.map((x) => Buffer.concat(x));
+  } finally { getRx = null; binTarget = null; }
+}
+const pmeta = new PrinterMeta(DATA_DIR, deviceGet, (p, meta) => broadcast({ t: 'pmeta', path: p, meta: publicMeta(meta) }));
+const publicMeta = (m) => (m && m.ok ? { plates: m.plates, thumbs: m.thumbs, v: m.hash } : null);
+// one file at a time, only while the ESP32 has nothing else to do
+setInterval(() => {
+  if (!state.device.online || uploadBusy() || snapPromise || pending.size || !pmeta.todo.length) return;
+  pmeta.step().catch(() => {});
+}, 2500).unref();
 
 // request/response with the device (ls, rm, mqtt ack)
 function deviceRequest(msg, timeoutMs = 30000) {
@@ -445,6 +481,7 @@ async function refreshPrinterFiles(dir) {
   const items = r.items.filter((x) => x.n !== '.' && x.n !== '..');
   state.printerFiles[dir] = { items, at: now() };
   broadcast({ t: 'files', path: dir, items, at: now() });
+  pmeta.enqueue(dir, items);
   return items;
 }
 
@@ -549,6 +586,10 @@ function onDeviceMessage(raw) {
   switch (m.t) {
     case 'snap_begin':
       snapRx = { id: m.id, chunks: [], size: 0 };
+      binTarget = 'snap';
+      break;
+    case 'get_range':
+      if (getRx && getRx.id === m.id) { getRx.idx = m.i; binTarget = 'get'; }
       break;
     case 'thumb_req':
       sendThumbToDevice().catch(() => {});
@@ -694,6 +735,7 @@ function snapshot() {
     settings,
     snapshot: state.snapshot,
     queue: state.queue,
+    pmeta: Object.fromEntries(Object.entries(pmeta.map).filter(([, m]) => m.ok).map(([k, m]) => [k, publicMeta(m)])),
   };
 }
 
@@ -837,6 +879,24 @@ async function api(req, res, u, p) {
     const items = await refreshPrinterFiles(b.path || '/');
     return send(res, 200, { items });
   }
+  if (p === '/api/printer/meta' && m === 'GET') {
+    const pp = u.searchParams.get('path');
+    const mt = pmeta.get(pp);
+    if (!mt || !mt.ok) {
+      const dir = pp.slice(0, pp.lastIndexOf('/')) || '/';
+      const it = (state.printerFiles[dir]?.items || []).find((x) => (dir === '/' ? '/' : dir + '/') + x.n === pp);
+      if (it) { pmeta.enqueue(dir, [it]); const i = pmeta.todo.findIndex((t) => t.path === pp); if (i > 0) pmeta.todo.unshift(...pmeta.todo.splice(i, 1)); }
+      return send(res, 202, { pending: true });
+    }
+    return send(res, 200, publicMeta(mt));
+  }
+  if (p === '/api/printer/thumb' && m === 'GET') {
+    const mt = pmeta.get(u.searchParams.get('path'));
+    const plate = +u.searchParams.get('plate') || (mt && mt.thumbs && mt.thumbs[0]);
+    if (!mt || !mt.ok || !mt.thumbs.includes(plate)) return send(res, 404, { error: 'no thumb' });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=604800' });
+    return fs.createReadStream(pmeta.thumbFile(mt, plate)).pipe(res);
+  }
   if (p === '/api/printer/rm' && m === 'POST') {
     const b = await readJson(req);
     if (!b.path || !/\.(3mf|gcode)$/i.test(b.path)) throw new Error('Chỉ xoá được file .3mf/.gcode');
@@ -893,9 +953,20 @@ async function api(req, res, u, p) {
   if (p === '/api/queue' && m === 'GET') return send(res, 200, state.queue);
   if (p === '/api/queue' && m === 'POST') {
     const b = await readJson(req);
+    if (b.source === 'printer') {
+      const full = String(b.path || '');
+      if (!/\.3mf$/i.test(full)) throw new Error('Cần file .3mf');
+      const e = { id: uid(), source: 'printer', path: full, name: full.slice(full.lastIndexOf('/') + 1), plate: +b.plate || 1, options: b.options || {}, addedAt: now(),
+        harvest: { ok: false, reason: 'File nằm sẵn trong máy in, không chèn được quy trình gạt' } };
+      state.queue.items.push(e);
+      saveQueue();
+      log(`Thêm vào hàng đợi (từ máy in): ${e.name} (plate ${e.plate})`);
+      queueTick(state.status);
+      return send(res, 200, state.queue);
+    }
     const meta = fileMeta(b.fileId);
     if (!meta) throw new Error('Không tìm thấy file');
-    const e = { id: uid(), fileId: meta.id, name: safeName(meta.name), plate: +b.plate || 1, options: b.options || {}, addedAt: now() };
+    const e = { id: uid(), source: 'server', fileId: meta.id, name: safeName(meta.name), plate: +b.plate || 1, options: b.options || {}, addedAt: now() };
     try {
       const info = harvest.analyze3mf(path.join(FILES_DIR, meta.id + '.3mf'), e.plate);
       const why = harvest.checkHarvestable(info, settings.harvest);
@@ -918,7 +989,7 @@ async function api(req, res, u, p) {
     if (i > 0) { const [x] = state.queue.items.splice(i, 1); state.queue.items.splice(i - 1, 0, x); saveQueue(); }
     return send(res, 200, state.queue);
   }
-  if (p === '/api/queue/go' && m === 'POST') return send(res, 200, publicJob(queueGo()));
+  if (p === '/api/queue/go' && m === 'POST') { const j = queueGo(); return send(res, 200, j.stream !== undefined || j.type ? publicJob(j) : j); }
   if (p === '/api/queue/pause' && m === 'POST') {
     const b = await readJson(req);
     state.queue.paused = !!b.paused;
@@ -1080,7 +1151,8 @@ wssDevice.on('connection', (ws, req) => {
   ws.on('message', (data, isBinary) => {
     if (!isBinary) return onDeviceMessage(data.toString('utf8'));
     state.device.lastSeen = now();
-    if (snapRx && snapRx.size < 2e6) { snapRx.chunks.push(data); snapRx.size += data.length; }
+    if (binTarget === 'get' && getRx && getRx.idx >= 0) getRx.parts[getRx.idx].push(data);
+    else if (snapRx && snapRx.size < 2e6) { snapRx.chunks.push(data); snapRx.size += data.length; }
   });
   ws.on('close', () => {
     if (deviceWs !== ws) return;

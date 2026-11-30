@@ -80,3 +80,10 @@ nav button i{font-style:normal;font-size:18px}nav button.on{color:var(--acc)}
 .opt input[type=checkbox]{width:22px;height:22px;margin:0}
 .fil{display:flex;align-items:center;gap:8px;padding:6px 0}.fil .sw{width:22px;height:22px;margin:0}.fil select{flex:1}
 .toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#1e293b;border:1px solid #334155;padding:10px 16px;border-radius:12px;z-index:30;max-width:90%;font-size:14px}
+
+.ic{width:1.15em;height:1.15em;vertical-align:-.22em;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+nav button i .ic{width:22px;height:22px;vertical-align:0}
+.hd{display:inline-flex;align-items:center;gap:6px}.hd .ic{color:var(--acc)}
+.btn .ic{margin-right:2px}.btn.small .ic{margin:0}
+.prob .ic{color:#fdba74}
+.it.dir{cursor:pointer}.it .fold{width:52px;height:52px;border-radius:8px;background:#0e1527;display:flex;align-items:center;justify-content:center;color:var(--acc);flex:none}.it .fold .ic{width:24px;height:24px}

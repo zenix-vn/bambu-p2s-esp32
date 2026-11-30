@@ -22,12 +22,14 @@
 static const char *TAG = "jobs";
 xfer_state_t g_xfer;
 
-typedef enum { J_PUT, J_LS, J_RM, J_SNAP, J_OTA } jtype_t;
+typedef enum { J_PUT, J_LS, J_RM, J_SNAP, J_OTA, J_GET } jtype_t;
 typedef struct {
     jtype_t type;
     char id[40];
     char path[192];
     uint32_t size;
+    uint8_t nr;            // J_GET: byte ranges to read
+    uint32_t roff[8], rlen[8];
 } job_t;
 
 static QueueHandle_t s_q;
@@ -410,6 +412,45 @@ out:
     esp_restart();
 }
 
+// ---- partial reads of a file on the printer (zip directory + thumbnails of a .3mf)
+//   {"t":"get","id":..,"path":"/a.3mf","ranges":[[off,len],...]}
+//   -> {"t":"get_range","id":..,"i":k} + binary frames for each range, then {"t":"done"}
+static void do_get(job_t *j)
+{
+    char err[96] = "";
+    uint32_t total = 0;
+    uint8_t *buf = malloc(4096);
+    ftps_t *f = buf ? ftps_connect(g_cfg.printer_ip, "bblp", g_cfg.printer_code, err, sizeof(err)) : NULL;
+    if (!f) { if (!err[0]) strcpy(err, "hết RAM"); goto out; }
+    for (int k = 0; k < j->nr && !err[0]; k++) {
+        char cmd[220];
+        snprintf(cmd, sizeof(cmd), "REST %lu", (unsigned long)j->roff[k]);
+        if (ftps_cmd(f, cmd) != 350) { snprintf(err, sizeof(err), "REST: %s", ftps_last(f)); break; }
+        snprintf(cmd, sizeof(cmd), "RETR %s", j->path);
+        if (ftps_data_begin(f, cmd)) { snprintf(err, sizeof(err), "RETR: %s", ftps_last(f)); break; }
+        char b[120];
+        size_t pos = snprintf(b, sizeof(b), "{\"t\":\"get_range\",\"id\":");
+        json_str(b, sizeof(b), &pos, j->id);
+        snprintf(b + pos, sizeof(b) - pos, ",\"i\":%d}", k);
+        if (!cloud_send_text(b, 3000)) { strcpy(err, "mất kết nối server"); ftps_data_abort(f); break; }
+        uint32_t left = j->rlen[k];
+        while (left > 0) {
+            int n = ftps_data_read(f, buf, left < 4096 ? left : 4096);
+            if (n < 0) { strcpy(err, "lỗi đọc file"); break; }
+            if (n == 0) break;  // end of file
+            if (!cloud_send_bin(buf, n, 5000)) { strcpy(err, "mất kết nối server"); break; }
+            left -= n;
+            total += n;
+        }
+        if (left == 0) ftps_data_abort(f);   // stopped before the end of the file
+        else ftps_data_end(f);
+    }
+out:
+    if (f) ftps_close(f);
+    free(buf);
+    reply_done(j->id, err[0] == 0, err, total);
+}
+
 static void job_task(void *arg)
 {
     job_t *j = malloc(sizeof(job_t));
@@ -421,6 +462,7 @@ static void job_task(void *arg)
         else if (j->type == J_RM) do_rm(j);
         else if (j->type == J_SNAP) do_snap(j);
         else if (j->type == J_OTA) do_ota(j);
+        else if (j->type == J_GET) do_get(j);
     }
 }
 
@@ -456,6 +498,21 @@ bool jobs_submit_json(const char *json, int len)
         cJSON *sz = cJSON_GetObjectItem(r, "size");
         j.size = cJSON_IsNumber(sz) ? (uint32_t)sz->valuedouble : 0;
         if (!j.size || g_xfer.active) ack(id, false, g_xfer.active ? "đang bận chép file" : "size=0");
+        else if (xQueueSend(s_q, &j, 0) != pdTRUE) ack(id, false, "hàng đợi đầy");
+    } else if (!strcmp(t, "get")) {
+        job_t j = {.type = J_GET};
+        strlcpy(j.id, id, sizeof(j.id));
+        const char *path = cJSON_GetStringValue(cJSON_GetObjectItem(r, "path"));
+        strlcpy(j.path, path ? path : "", sizeof(j.path));
+        cJSON *rg = cJSON_GetObjectItem(r, "ranges");
+        uint32_t sum = 0;
+        for (int k = 0; cJSON_IsArray(rg) && k < cJSON_GetArraySize(rg) && j.nr < 8; k++) {
+            cJSON *it = cJSON_GetArrayItem(rg, k);
+            j.roff[j.nr] = (uint32_t)cJSON_GetNumberValue(cJSON_GetArrayItem(it, 0));
+            j.rlen[j.nr] = (uint32_t)cJSON_GetNumberValue(cJSON_GetArrayItem(it, 1));
+            sum += j.rlen[j.nr++];
+        }
+        if (!path || !j.nr || sum > 1024 * 1024) ack(id, false, "yêu cầu đọc không hợp lệ");
         else if (xQueueSend(s_q, &j, 0) != pdTRUE) ack(id, false, "hàng đợi đầy");
     } else if (!strcmp(t, "snap")) {
         job_t j = {.type = J_SNAP};

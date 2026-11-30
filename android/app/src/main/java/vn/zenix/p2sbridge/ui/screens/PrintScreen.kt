@@ -1,0 +1,449 @@
+package vn.zenix.p2sbridge.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import vn.zenix.p2sbridge.data.*
+import vn.zenix.p2sbridge.ui.AppViewModel
+import vn.zenix.p2sbridge.ui.PrintOptions
+import vn.zenix.p2sbridge.ui.UiState
+import vn.zenix.p2sbridge.ui.components.*
+import vn.zenix.p2sbridge.ui.theme.P2SColors
+import kotlin.math.sqrt
+
+private enum class Source(val label: String, val icon: ImageVector) {
+    Phone("Điện thoại", Icons.Rounded.Smartphone),
+    Server("Server", Icons.Rounded.Cloud),
+    Printer("Máy in", P2SIcons.Printer),
+}
+
+@Composable
+private fun accentSegColors() = SegmentedButtonDefaults.colors(
+    activeContainerColor = P2SColors.Accent.copy(alpha = 0.18f), activeContentColor = P2SColors.Accent, activeBorderColor = P2SColors.Accent.copy(alpha = 0.5f),
+)
+
+// ================================================================== "In file" tab
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PrintScreen(vm: AppViewModel, ui: UiState, onPrintSd: (String) -> Unit) {
+    var source by rememberSaveable { mutableStateOf(Source.Phone) }
+    Column(Modifier.fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Source.entries.forEachIndexed { i, s ->
+                SegmentedButton(source == s, { source = s }, SegmentedButtonDefaults.itemShape(i, Source.entries.size), colors = accentSegColors(),
+                    icon = { Icon(s.icon, null, Modifier.size(18.dp)) }) { Text(s.label, maxLines = 1, fontSize = 13.sp) }
+            }
+        }
+        when (source) {
+            Source.Phone -> PhoneSource(vm, ui)
+            Source.Server -> ServerSource(vm, ui)
+            Source.Printer -> PrinterSource(vm, ui, onPrintSd)
+        }
+    }
+}
+
+@Composable
+private fun PhoneSource(vm: AppViewModel, ui: UiState) {
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { vm.upload(it) } }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(P2SColors.Accent.copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
+                        Icon(P2SIcons.Upload3mf, null, tint = P2SColors.Accent)
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Chọn file .3mf trên điện thoại", style = MaterialTheme.typography.titleMedium)
+                        Text("File đã slice trong Bambu Studio / OrcaSlicer. Có thể chia sẻ file từ Zalo, Drive… vào app.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                val up = ui.upload
+                if (up != null) {
+                    Text(ui.uploadName, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator({ up }, Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)))
+                    Text("Đang tải lên server ${(up * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+                } else Button({ picker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Rounded.FileOpen, null); Spacer(Modifier.width(8.dp)); Text("Chọn file")
+                }
+            }
+        }
+        jobsItem(ui, vm)
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.jobsItem(ui: UiState, vm: AppViewModel) {
+    val active = ui.jobs.filter { (it.type == "upload" || it.type == "ota") && (it.status == "running" || System.currentTimeMillis() - it.updatedAt < 120_000) }.take(3)
+    if (active.isNotEmpty()) item {
+        SectionCard(title = "Tiến trình") { active.forEach { j -> JobRow(j) { vm.cancelJob(j) } } }
+    }
+}
+
+@Composable
+private fun ServerSource(vm: AppViewModel, ui: UiState) {
+    var delFile by remember { mutableStateOf<ServerFile?>(null) }
+    delFile?.let { f -> ConfirmDialog("Xoá file khỏi server?", f.name, "Xoá", danger = true, onDismiss = { delFile = null }) { vm.deleteServerFile(f) } }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        jobsItem(ui, vm)
+        if (ui.files.isEmpty()) item { EmptyHint(Icons.Rounded.CloudOff, "Chưa có file nào trên server") }
+        items(ui.files, key = { it.id }) { f ->
+            FileRow(
+                thumb = f.thumbs.firstOrNull()?.let { vm.api.url("/api/files/${f.id}/thumb/$it") },
+                title = f.name, sub = "${fmtMb(f.size)} · ${f.plates.count { it.sliced }} plate đã slice",
+                onClick = { vm.openFile.value = f }, onDelete = { delFile = f },
+            )
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+}
+
+@Composable
+private fun PrinterSource(vm: AppViewModel, ui: UiState, onPrintSd: (String) -> Unit) {
+    var dir by rememberSaveable { mutableStateOf("/") }
+    var del by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(dir) { if (ui.printerFiles[dir] == null) vm.listPrinter(dir) }
+    del?.let { path -> ConfirmDialog("Xoá khỏi máy in?", path.substringAfterLast('/'), "Xoá", danger = true, onDismiss = { del = null }) { vm.deletePrinterFile(path) } }
+    val all = ui.printerFiles[dir] ?: emptyList()
+    val dirs = all.filter { it.dir && it.name != "System Volume Information" && it.name != "." && it.name != ".." }.sortedBy { it.name.lowercase() }
+    val files = all.filter { !it.dir }.sortedBy { it.name.lowercase() }
+    fun full(n: String) = (if (dir == "/") "/" else "$dir/") + n
+
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalIconButton({ dir = dir.substringBeforeLast('/', "").ifEmpty { "/" } }, enabled = dir != "/") { Icon(Icons.Rounded.ArrowUpward, "Thư mục cha") }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(if (dir == "/") "Thẻ nhớ" else dir.substringAfterLast('/'), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (files.isNotEmpty()) "${files.size} file · ${fmtMb(files.sumOf { it.size })}" else dir, style = MaterialTheme.typography.bodySmall)
+                }
+                FilledTonalIconButton({ vm.listPrinter(dir) }, enabled = !ui.loadingFiles) {
+                    if (ui.loadingFiles) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.Refresh, "Tải lại")
+                }
+            }
+        }
+        items(dirs, key = { "d:" + it.name }) { d ->
+            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.clickable { dir = full(d.name) }) {
+                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Folder, null, tint = P2SColors.Accent)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(d.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Icon(Icons.Rounded.ChevronRight, null, tint = P2SColors.Muted)
+                }
+            }
+        }
+        if (files.isEmpty() && dirs.isEmpty() && !ui.loadingFiles) item { EmptyHint(Icons.Rounded.SdCard, "Không có file") }
+        items(files, key = { it.name }) { f ->
+            val path = full(f.name)
+            val pm = ui.pmeta[path]
+            val is3mf = f.name.lowercase().endsWith(".3mf")
+            FileRow(
+                thumb = pm?.thumbs?.firstOrNull()?.let { vm.printerThumb(path, it) },
+                title = f.name,
+                sub = listOfNotNull(fmtMb(f.size), pm?.plates?.firstOrNull()?.let { p -> listOfNotNull(p.prediction.takeIf { it > 0 }?.let { fmtMin(it / 60) }, p.weight.takeIf { it > 0 }?.let { "${it.toInt()}g" }).joinToString(" · ").ifEmpty { null } }, f.date).joinToString(" · "),
+                onClick = if (is3mf) ({ onPrintSd(path) }) else null,
+                onDelete = { del = path },
+                placeholder = if (is3mf) P2SIcons.Upload3mf else Icons.Rounded.InsertDriveFile,
+            )
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+}
+
+@Composable
+private fun FileRow(thumb: String?, title: String, sub: String, onClick: (() -> Unit)?, onDelete: () -> Unit, placeholder: ImageVector = P2SIcons.Upload3mf) {
+    Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                if (thumb != null) AuthImage(thumb, Modifier.fillMaxSize(), ContentScale.Fit) else Icon(placeholder, null, tint = P2SColors.Muted)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(sub, style = MaterialTheme.typography.bodySmall)
+            }
+            if (onClick != null) FilledTonalIconButton(onClick) { Icon(Icons.Rounded.PlayArrow, "In") }
+            IconButton(onDelete) { Icon(Icons.Rounded.DeleteOutline, "Xoá", tint = P2SColors.Muted) }
+        }
+    }
+}
+
+@Composable
+private fun JobRow(j: Job, onCancel: () -> Unit) {
+    val (label, color) = when (j.status) {
+        "running" -> "Đang chạy" to P2SColors.Accent
+        "done" -> "Xong" to P2SColors.Green
+        "error" -> "Lỗi" to P2SColors.Red
+        else -> "Chờ" to P2SColors.Muted
+    }
+    Column(Modifier.padding(vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(j.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.width(8.dp))
+            Pill(label, color)
+            if (j.status == "running") IconButton(onCancel, Modifier.size(36.dp)) { Icon(Icons.Rounded.Close, "Huỷ", Modifier.size(18.dp)) }
+        }
+        if (j.status == "running" && j.size > 0) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator({ j.done.toFloat() / j.size }, Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)))
+            Text("${(j.done * 100 / j.size)}% · ${fmtMb(j.done)} / ${fmtMb(j.size)}" + if (j.speed > 0) " · ${j.speed / 1024} KB/s" else "",
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+        }
+        val sub = listOf(j.phase, j.err).filter { it.isNotEmpty() }.joinToString(" · ")
+        if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = if (j.status == "error") P2SColors.Red else P2SColors.Muted)
+    }
+}
+
+// ================================================================== "Hàng đợi" tab
+@Composable
+fun QueueScreen(vm: AppViewModel, ui: UiState) {
+    val q = ui.queue
+    var confirmGo by remember { mutableStateOf(false) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(q.autoAt) { while (q.autoAt > 0) { now = System.currentTimeMillis(); delay(1000) } }
+    if (confirmGo) ConfirmDialog("In file kế tiếp?", "Bàn in đã sạch và sẵn sàng cho file tiếp theo?", "In tiếp", onDismiss = { confirmGo = false }) { vm.queueGo() }
+
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.QueuePlayNext, null, tint = P2SColors.Accent)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(if (q.paused) "Hàng đợi đang tạm dừng" else "Hàng đợi đang chạy", style = MaterialTheme.typography.titleMedium)
+                        Text("In xong một file, máy chờ xác nhận đã dọn bàn (hoặc tự gạt sản phẩm) rồi in file kế tiếp.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(!q.paused, { vm.queuePause(!it) })
+                }
+                if (q.autoAt > now && !q.paused) {
+                    Spacer(Modifier.height(12.dp))
+                    Surface(shape = RoundedCornerShape(14.dp), color = P2SColors.Accent.copy(alpha = 0.12f)) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(P2SIcons.Sweep, null, tint = P2SColors.Accent)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Đã gạt sản phẩm. In tiếp sau ${(q.autoAt - now) / 1000} giây", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton({ vm.queuePause(true) }) { Text("Dừng") }
+                        }
+                    }
+                }
+                if (q.waitingClear && q.items.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Button({ confirmGo = true }, Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {
+                        Icon(Icons.Rounded.CheckCircle, null); Spacer(Modifier.width(8.dp)); Text("Đã dọn bàn — in file kế tiếp", textAlign = TextAlign.Center)
+                    }
+                }
+            }
+        }
+        if (q.items.isEmpty()) item { EmptyHint(Icons.Rounded.PlaylistAdd, "Hàng đợi trống. Mở một file ở tab In file rồi chọn \"Hàng đợi\".") }
+        items(q.items, key = { it.id }) { x ->
+            val i = q.items.indexOf(x)
+            val thumb = if (x.source == "printer") ui.pmeta[x.path]?.thumbs?.let { t -> (if (x.plate in t) x.plate else t.firstOrNull())?.let { vm.printerThumb(x.path, it) } }
+                        else ui.files.find { it.id == x.fileId }?.let { f -> (if (x.plate in f.thumbs) x.plate else f.thumbs.firstOrNull())?.let { vm.api.url("/api/files/${f.id}/thumb/$it") } }
+            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${i + 1}", style = MaterialTheme.typography.titleMedium, color = P2SColors.Muted, modifier = Modifier.width(24.dp), textAlign = TextAlign.Center)
+                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                        if (thumb != null) AuthImage(thumb, Modifier.fillMaxSize(), ContentScale.Fit) else Icon(P2SIcons.Upload3mf, null, tint = P2SColors.Muted)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(x.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(if (x.source == "printer") P2SIcons.Printer else Icons.Rounded.Cloud, null, Modifier.size(13.dp), tint = P2SColors.Muted)
+                            Spacer(Modifier.width(4.dp))
+                            Text("plate ${x.plate}", style = MaterialTheme.typography.bodySmall)
+                            if (x.harvestOk != null) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(if (x.harvestOk) P2SIcons.Sweep else Icons.Rounded.PanTool, null, Modifier.size(13.dp), tint = if (x.harvestOk) P2SColors.Green else P2SColors.Muted)
+                                Spacer(Modifier.width(3.dp))
+                                Text(if (x.harvestOk) "tự gạt" else "dọn tay", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    if (i > 0) IconButton({ vm.queueUp(x.id) }, Modifier.size(40.dp)) { Icon(Icons.Rounded.ArrowUpward, "Lên", Modifier.size(18.dp)) }
+                    IconButton({ vm.queueRemove(x.id) }, Modifier.size(40.dp)) { Icon(Icons.Rounded.Close, "Xoá", Modifier.size(18.dp)) }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+}
+
+// ================================================================== print sheet (all sources)
+fun autoMapping(fil: List<Filament>, trays: List<Tray>): List<Int> {
+    val ts = trays.filter { it.present }
+    fun rgb(c: String): Triple<Int, Int, Int> = runCatching {
+        val h = c.removePrefix("#").take(6); Triple(h.substring(0, 2).toInt(16), h.substring(2, 4).toInt(16), h.substring(4, 6).toInt(16))
+    }.getOrDefault(Triple(0, 0, 0))
+    fun dist(a: String, b: String): Double { val x = rgb(a); val y = rgb(b)
+        return sqrt(((x.first - y.first) * (x.first - y.first) + (x.second - y.second) * (x.second - y.second) + (x.third - y.third) * (x.third - y.third)).toDouble()) }
+    return fil.map { f ->
+        val same = ts.filter { it.type.equals(f.type, true) }
+        (same.ifEmpty { ts }).minByOrNull { dist(it.color, f.color) }?.idx ?: -1
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?, onClose: () -> Unit) {
+    val name = file?.name ?: sdPath?.substringAfterLast('/') ?: return
+    if (sdPath != null) LaunchedEffect(sdPath) { if (ui.pmeta[sdPath] == null) vm.requestMeta(sdPath) }
+    val pm = sdPath?.let { ui.pmeta[it] }
+    val plates = file?.plates ?: pm?.plates ?: emptyList()
+    val thumbs = file?.thumbs ?: pm?.thumbs ?: emptyList()
+    fun thumbUrl(p: Int) = if (file != null) vm.api.url("/api/files/${file.id}/thumb/$p") else vm.printerThumb(sdPath!!, p)
+    val sliced = plates.filter { it.sliced }
+    var plate by remember(plates.size) { mutableIntStateOf(sliced.firstOrNull()?.index ?: 1) }
+    var plateText by remember { mutableStateOf("1") }
+    val trays = ui.status?.trays?.filter { it.present } ?: emptyList()
+    val fil = plates.find { it.index == plate }?.filaments ?: emptyList()
+    var mapping by remember(plate, fil.size) { mutableStateOf(autoMapping(fil, trays)) }
+    var useAms by remember { mutableStateOf(trays.isNotEmpty()) }
+    var level by remember { mutableStateOf(ui.bedLevelingDefault) }
+    var timelapse by remember { mutableStateOf(false) }
+    var flow by remember { mutableStateOf(false) }
+    var vib by remember { mutableStateOf(false) }
+
+    fun options(): PrintOptions {
+        val full = if (fil.isNotEmpty()) MutableList(fil.maxOf { it.id }) { -1 }.also { m -> fil.forEachIndexed { i, f -> m[f.id - 1] = mapping.getOrElse(i) { -1 } } }
+                   else listOfNotNull(trays.firstOrNull()?.idx)
+        return PrintOptions(useAms, full, level, timelapse, flow, vib)
+    }
+    fun plateNo() = if (plates.isEmpty()) plateText.toIntOrNull() ?: 1 else plate
+
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (file != null) Icons.Rounded.Cloud else P2SIcons.Printer, null, tint = P2SColors.Accent, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (file != null) "File trên server" else "File trong máy in", style = MaterialTheme.typography.titleLarge)
+            }
+            Text(name + (file?.let { " · " + fmtMb(it.size) } ?: ""), style = MaterialTheme.typography.bodySmall, maxLines = 3)
+            if (sdPath != null && pm == null) {
+                Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp))
+                    Text("Đang đọc thông tin plate từ máy in…", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (plates.isNotEmpty() && sliced.isEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF3A2A10)) {
+                    Text("File này chưa được slice (không có G-code) nên máy in không in được. Hãy slice trong Bambu Studio rồi xuất file \"sliced\".",
+                        Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = Color(0xFFFDE68A))
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            if (plates.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(plates) { pp ->
+                        val sel = pp.index == plate
+                        Column(
+                            Modifier.width(104.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                .border(2.dp, if (sel) P2SColors.Accent else Color.Transparent, RoundedCornerShape(16.dp))
+                                .clickable(enabled = pp.sliced) { plate = pp.index }.alpha(if (pp.sliced) 1f else 0.4f).padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            AuthImage(if (pp.index in thumbs) thumbUrl(pp.index) else null, Modifier.size(84.dp).clip(RoundedCornerShape(10.dp)), ContentScale.Fit)
+                            Text("Plate ${pp.index}", style = MaterialTheme.typography.labelMedium)
+                            Text(listOfNotNull(pp.prediction.takeIf { it > 0 }?.let { fmtMin(it / 60) }, pp.weight.takeIf { it > 0 }?.let { "${it.toInt()}g" }).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                        }
+                    }
+                }
+            } else if (sdPath == null || pm != null) {
+                OutlinedTextField(plateText, { plateText = it.filter(Char::isDigit) }, label = { Text("Plate số") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(14.dp))
+            OptionRow(P2SIcons.Spool, "Dùng AMS", useAms, trays.isNotEmpty()) { useAms = it }
+            if (useAms && fil.isNotEmpty()) fil.forEachIndexed { i, f ->
+                FilamentMap(f, trays, mapping.getOrElse(i) { -1 }) { v -> mapping = mapping.toMutableList().also { m -> while (m.size <= i) m.add(-1); m[i] = v } }
+            }
+            OptionRow(Icons.Rounded.GridOn, "Cân bằng bàn (bed leveling)", level) { level = it }
+            OptionRow(Icons.Rounded.Movie, "Timelapse", timelapse) { timelapse = it }
+            OptionRow(Icons.Rounded.WaterDrop, "Hiệu chỉnh lưu lượng (flow)", flow) { flow = it }
+            OptionRow(Icons.Rounded.Vibration, "Hiệu chỉnh rung (vibration)", vib) { vib = it }
+            Spacer(Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (file != null) OutlinedButton({ vm.sendFile(file, false, plateNo(), options()); onClose() }, Modifier.weight(1f).heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {
+                    Text("Chỉ chép", textAlign = TextAlign.Center)
+                }
+                OutlinedButton({
+                    if (file != null) vm.addToQueue(file, plateNo(), options()) else vm.addPrinterFileToQueue(sdPath!!, plateNo(), options())
+                    onClose()
+                }, Modifier.weight(1f).heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Rounded.PlaylistAdd, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Hàng đợi", textAlign = TextAlign.Center)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Button({
+                if (file != null) vm.sendFile(file, true, plateNo(), options()) else vm.printFromSd(sdPath!!, plateNo(), options())
+                onClose()
+            }, Modifier.fillMaxWidth().heightIn(min = 54.dp), shape = RoundedCornerShape(14.dp), enabled = plates.isEmpty() || sliced.isNotEmpty()) {
+                Icon(Icons.Rounded.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text(if (file != null) "Chép & in ngay" else "In ngay")
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionRow(icon: ImageVector, label: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = P2SColors.Muted, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Switch(value, onChange, enabled = enabled)
+    }
+}
+
+@Composable
+private fun FilamentMap(f: Filament, trays: List<Tray>, selected: Int, onSelect: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val cur = trays.find { it.idx == selected }
+    Row(Modifier.fillMaxWidth().padding(start = 32.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(18.dp).clip(RoundedCornerShape(9.dp)).background(parseHex(f.color)))
+        Spacer(Modifier.width(8.dp))
+        Text("${f.type} ${if (f.usedG > 0) "%.0fg".format(f.usedG) else ""}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        Box {
+            AssistChip(onClick = { open = true }, label = { Text(cur?.let { "${it.label} ${it.type}" } ?: "Chọn khay") },
+                leadingIcon = { cur?.let { Box(Modifier.size(12.dp).clip(RoundedCornerShape(6.dp)).background(parseHex(it.color))) } })
+            DropdownMenu(open, { open = false }) {
+                trays.forEach { t ->
+                    DropdownMenuItem(text = { Text("${t.label} ${t.type}") }, onClick = { onSelect(t.idx); open = false },
+                        leadingIcon = { Box(Modifier.size(14.dp).clip(RoundedCornerShape(7.dp)).background(parseHex(t.color))) })
+                }
+            }
+        }
+    }
+}

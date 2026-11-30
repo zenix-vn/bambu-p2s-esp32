@@ -44,16 +44,16 @@
         </div>
         <div id="hmsBox" class="warn hidden"></div>
         <div class="controls">
-          <button class="btn" id="btnPause">⏸ Tạm dừng</button>
-          <button class="btn" id="btnResume">▶ Tiếp tục</button>
-          <button class="btn danger" id="btnStop">■ Dừng</button>
+          <button class="btn" id="btnPause"><svg class="ic"><use href="/icons.svg#pause"/></svg> Tạm dừng</button>
+          <button class="btn" id="btnResume"><svg class="ic"><use href="/icons.svg#play"/></svg> Tiếp tục</button>
+          <button class="btn danger" id="btnStop"><svg class="ic"><use href="/icons.svg#stop"/></svg> Dừng</button>
         </div>
       </div>
 
       <div class="card cam">
-        <div class="row between"><b>📷 Camera</b><span id="camTime" class="small muted"></span></div>
+        <div class="row between"><b class="hd"><svg class="ic"><use href="/icons.svg#camera"/></svg> Camera</b><span id="camTime" class="small muted"></span></div>
         <div class="camBox"><img id="camImg" alt=""><span id="camMsg" class="muted small">Chưa có ảnh — bấm "Chụp ảnh"</span></div>
-        <div class="row gap"><button class="btn primary" id="btnSnap">📷 Chụp ảnh</button>
+        <div class="row gap"><button class="btn primary" id="btnSnap"><svg class="ic"><use href="/icons.svg#camera"/></svg> Chụp ảnh</button>
           <label class="small muted row" style="gap:6px"><input type="checkbox" id="camAuto" style="width:auto;margin:0"> Tự chụp mỗi 30 giây</label></div>
       </div>
 
@@ -71,7 +71,7 @@
       <div class="card">
         <div class="row between"><b>Điều khiển</b></div>
         <div class="row gap">
-          <button class="btn" id="btnLight">💡 Đèn</button>
+          <button class="btn" id="btnLight"><svg class="ic"><use href="/icons.svg#bulb"/></svg> Đèn</button>
           <select id="speed" class="sel">
             <option value="1">Im lặng</option><option value="2">Tiêu chuẩn</option><option value="3">Thể thao</option><option value="4">Tốc độ cao</option>
           </select>
@@ -86,16 +86,16 @@
             <button class="btn small" data-pre="55,0">Bàn 55° (PLA)</button>
             <button class="btn small" data-pre="70,0">Bàn 70° (PETG)</button>
             <button class="btn small" data-pre="90,0">Bàn 90° (ABS/ASA)</button>
-            <button class="btn small" id="btnCool">❄ Tắt nhiệt</button>
-            <button class="btn small" id="btnHome">⌂ Về gốc (G28)</button>
+            <button class="btn small" id="btnCool"><svg class="ic"><use href="/icons.svg#snow"/></svg> Tắt nhiệt</button>
+            <button class="btn small" id="btnHome"><svg class="ic"><use href="/icons.svg#home"/></svg> Về gốc (G28)</button>
           </div>
           <div class="small muted" style="margin:12px 0 4px">Nạp / rút nhựa</div>
-          <div class="row gap"><select id="loadTray" class="sel"></select><button class="btn small" id="btnLoad">⬇ Nạp</button><button class="btn small" id="btnUnload">⬆ Rút nhựa</button></div>
+          <div class="row gap"><select id="loadTray" class="sel"></select><button class="btn small" id="btnLoad"><svg class="ic"><use href="/icons.svg#load"/></svg> Nạp</button><button class="btn small" id="btnUnload"><svg class="ic"><use href="/icons.svg#unload"/></svg> Rút nhựa</button></div>
           <div class="small muted" style="margin:12px 0 4px">Sấy nhựa AMS <span class="tag">thử nghiệm</span></div>
           <div class="row gap">
             <select id="dryTemp" class="sel"><option value="45">45° PLA</option><option value="55" selected>55° PETG/TPU</option><option value="65">65° ABS/ASA/PA</option></select>
             <select id="dryHours" class="sel"><option>4</option><option selected>6</option><option>8</option><option>12</option></select><span class="small muted">giờ</span>
-            <button class="btn small" id="btnDry">🔥 Bắt đầu sấy</button><button class="btn small" id="btnDryStop">Dừng sấy</button>
+            <button class="btn small" id="btnDry"><svg class="ic"><use href="/icons.svg#flame"/></svg> Bắt đầu sấy</button><button class="btn small" id="btnDryStop">Dừng sấy</button>
           </div>
           <p class="small muted">Theo báo cáo cộng đồng, P2S có thể từ chối lệnh sấy gửi qua mạng LAN; phản hồi của máy in sẽ hiện ở tab Nhật ký.</p>
         </details>
@@ -131,10 +131,10 @@
       <div class="card" id="queueCard">
         <div class="row between"><b>Hàng đợi in</b><label class="small muted row" style="gap:6px"><input type="checkbox" id="qPaused" style="width:auto;margin:0"> Tạm dừng</label></div>
         <p class="small muted">In xong file này, máy sẽ chờ bạn xác nhận <b>đã dọn bàn</b> (trên web hoặc nút trong Telegram) rồi mới in file kế tiếp.</p>
-        <div id="qWait" class="hidden"><button class="btn primary" id="btnQGo" style="width:100%">✅ Đã dọn bàn — in file kế tiếp</button></div>
+        <div id="qWait" class="hidden"><button class="btn primary" id="btnQGo" style="width:100%"><svg class="ic"><use href="/icons.svg#check"/></svg> Đã dọn bàn — in file kế tiếp</button></div>
         <div id="queueList" class="list"></div>
         <div id="qAuto" class="warn hidden"></div>
-        <details id="hvBox" style="margin-top:12px"><summary><b>🧹 Tự gạt sản phẩm khi in xong</b> <span id="hvState" class="small muted"></span></summary>
+        <details id="hvBox" style="margin-top:12px"><summary><b class="hd"><svg class="ic"><use href="/icons.svg#sweep"/></svg> Tự gạt sản phẩm khi in xong</b> <span id="hvState" class="small muted"></span></summary>
           <p class="small muted">Khi in xong, máy chờ bàn PEI nguội rồi dùng đầu phun gạt sản phẩm ra phía trước, sau đó tự in file kế tiếp trong hàng đợi.
             Quy trình được chèn vào cuối G-code (trước lệnh tắt động cơ), vì sau khi in xong P2S tắt động cơ và việc về gốc sẽ đâm vào vật in.</p>
           <div class="small" style="margin:8px 0"><b>Checklist bắt buộc</b></div>
@@ -151,7 +151,7 @@
           <div class="opt"><span>Đếm ngược trước khi in tiếp (giây)</span><input id="hvSec" type="number" min="30" max="1800" style="width:80px;margin:0"></div>
           <div class="small" style="margin:12px 0 4px"><b>Chạy thử (bắt buộc trước khi bật)</b></div>
           <p class="small muted">Bàn phải <b>trống</b>. Máy sẽ về gốc rồi chạy đúng đường gạt nhưng <b>ở trên không</b> (cao hơn vật 10mm) để bạn quan sát. Chỉ chạy khi máy không in.</p>
-          <div class="row gap"><button class="btn" id="hvDry">▶ Chạy thử trên không</button><button class="btn" id="hvDryOk">✓ Đường đi đúng</button></div>
+          <div class="row gap"><button class="btn" id="hvDry"><svg class="ic"><use href="/icons.svg#play"/></svg> Chạy thử trên không</button><button class="btn" id="hvDryOk"><svg class="ic"><use href="/icons.svg#check"/></svg> Đường đi đúng</button></div>
           <div class="opt" style="margin-top:10px"><span><b>Bật tự gạt sản phẩm</b></span><input type="checkbox" id="hvOn"></div>
         </details>
       </div>
@@ -165,8 +165,8 @@
     <section id="tab-sd" class="tab hidden">
       <div class="card">
         <div class="row between">
-          <select id="sdPath" class="sel"><option value="/">Thẻ nhớ /</option><option value="/cache">/cache</option></select>
-          <button class="btn" id="btnLs">↻ Tải lại</button>
+          <div class="row" style="gap:8px;min-width:0"><button class="btn small" id="sdUp" title="Thư mục cha"><svg class="ic"><use href="/icons.svg#up"/></svg></button><b id="sdDir" style="word-break:break-all">/</b></div>
+          <button class="btn" id="btnLs"><svg class="ic"><use href="/icons.svg#refresh"/></svg> Tải lại</button>
         </div>
         <p class="muted small" id="sdInfo"></p>
         <div id="sdList" class="list"></div>
@@ -178,7 +178,7 @@
       <div class="card">
         <b>Thiết bị</b>
         <div id="devInfo" class="small kv"></div>
-        <div class="row gap"><button class="btn" id="btnRefresh">↻ Đồng bộ trạng thái</button><button class="btn" id="btnReboot">⟲ Khởi động lại ESP32</button></div>
+        <div class="row gap"><button class="btn" id="btnRefresh"><svg class="ic"><use href="/icons.svg#refresh"/></svg> Đồng bộ trạng thái</button><button class="btn" id="btnReboot"><svg class="ic"><use href="/icons.svg#refresh"/></svg> Khởi động lại ESP32</button></div>
       </div>
       <div class="card">
         <b>Cài đặt</b>
@@ -196,13 +196,13 @@
         <div class="row between"><b>Firmware ESP32</b><span id="fwCur" class="small muted"></span></div>
         <div id="fwInfo" class="small muted kv"></div>
         <label class="drop" style="padding:14px"><input type="file" id="fwFile" accept=".bin"><span>Tải lên firmware .bin</span></label>
-        <button class="btn primary" id="fwInstall" style="margin-top:10px" disabled>⬆ Cập nhật ESP32</button>
+        <button class="btn primary" id="fwInstall" style="margin-top:10px" disabled><svg class="ic"><use href="/icons.svg#firmware"/></svg> Cập nhật ESP32</button>
         <div id="fwProg" class="prog hidden"><div></div><span></span></div>
       </div>
       <div class="card" id="tgCard">
         <div class="row between"><b>Thông báo Telegram</b><span id="tgState" class="small muted"></span></div>
         <ol class="small muted steps">
-          <li>Trên Telegram, chat với <b>@BotFather</b> → gửi <code>/newbot</code> → đặt tên → copy <b>token</b>.</li>
+          <li>Trên Telegram, chat với <b>@BotFather</b>, gửi <code>/newbot</code>, đặt tên rồi copy <b>token</b>.</li>
           <li>Dán token vào ô dưới và bấm <b>Lưu token</b>.</li>
           <li>Mở bot vừa tạo, bấm <b>Start</b> (hoặc gửi 1 tin bất kỳ), rồi bấm <b>Liên kết chat</b>.</li>
         </ol>
@@ -227,18 +227,18 @@
   </main>
 
   <nav>
-    <button data-tab="status" class="on"><i>◉</i>Trạng thái</button>
-    <button data-tab="print"><i>＋</i>In file mới</button>
-    <button data-tab="sd"><i>▤</i>Thẻ nhớ</button>
-    <button data-tab="history"><i>◷</i>Lịch sử</button>
-    <button data-tab="log"><i>☰</i>Nhật ký</button>
+    <button data-tab="status" class="on"><i><svg class="ic"><use href="/icons.svg#printer"/></svg></i>Trạng thái</button>
+    <button data-tab="print"><i><svg class="ic"><use href="/icons.svg#model"/></svg></i>In file mới</button>
+    <button data-tab="sd"><i><svg class="ic"><use href="/icons.svg#sd"/></svg></i>Thẻ nhớ</button>
+    <button data-tab="history"><i><svg class="ic"><use href="/icons.svg#history"/></svg></i>Lịch sử</button>
+    <button data-tab="log"><i><svg class="ic"><use href="/icons.svg#list"/></svg></i>Nhật ký</button>
   </nav>
 </div>
 
 <!-- print dialog -->
 <div id="dlg" class="dlg hidden">
   <div class="sheet">
-    <div class="row between"><b id="dlgTitle">In</b><button class="x" id="dlgClose">✕</button></div>
+    <div class="row between"><b id="dlgTitle">In</b><button class="x" id="dlgClose"><svg class="ic"><use href="/icons.svg#close"/></svg></button></div>
     <div id="dlgBody"></div>
   </div>
 </div>
