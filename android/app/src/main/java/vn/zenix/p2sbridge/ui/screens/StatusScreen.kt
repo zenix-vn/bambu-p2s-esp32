@@ -61,6 +61,12 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
     val look = stateLook(ui)
     var pending by remember { mutableStateOf<Pending?>(null) }
     pending?.let { d -> ConfirmDialog(d.title, d.text, d.confirm, d.danger, d.second, { pending = null }, d.run) }
+    var sheet by remember { mutableStateOf<String?>(null) }
+    when (sheet) {
+        "nozzle" -> TempSheet(vm, Heater.NOZZLE, p) { sheet = null }
+        "bed" -> TempSheet(vm, Heater.BED, p) { sheet = null }
+        "chamber" -> ChamberSheet(vm, p) { sheet = null }
+    }
 
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { HeroCard(p, look, onPause = {
@@ -81,10 +87,16 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
         item { CameraCard(vm, ui) }
 
         item {
+            // tap a tile to change it, like the temperature boxes in Bambu Studio
+            val tap = Modifier.clip(RoundedCornerShape(20.dp))
+            val can = p.online && ui.device.online
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatTile(P2SIcons.Nozzle, "Đầu phun", "${p.noz.toInt()}° / ${p.nozT.toInt()}°", Modifier.weight(1f), if (p.nozT > 0) P2SColors.Orange else P2SColors.Accent)
-                StatTile(P2SIcons.Bed, "Bàn nhiệt", "${p.bed.toInt()}° / ${p.bedT.toInt()}°", Modifier.weight(1f), if (p.bedT > 0) P2SColors.Orange else P2SColors.Accent)
-                StatTile(P2SIcons.Chamber, "Buồng in", "${p.cham.toInt()}°", Modifier.weight(1f))
+                StatTile(P2SIcons.Nozzle, "Đầu phun", "${p.noz.toInt()}° / ${p.nozT.toInt()}°",
+                    Modifier.weight(1f).then(tap).clickable(enabled = can) { sheet = "nozzle" }, if (p.nozT > 0) P2SColors.Orange else P2SColors.Accent, "Chạm để chỉnh")
+                StatTile(P2SIcons.Bed, "Bàn PEI", "${p.bed.toInt()}° / ${p.bedT.toInt()}°",
+                    Modifier.weight(1f).then(tap).clickable(enabled = can) { sheet = "bed" }, if (p.bedT > 0) P2SColors.Orange else P2SColors.Accent, "Chạm để chỉnh")
+                StatTile(P2SIcons.Chamber, "Buồng in", "${p.cham.toInt()}°",
+                    Modifier.weight(1f).then(tap).clickable(enabled = can) { sheet = "chamber" }, sub = "Quạt ${p.fans.getOrNull(2) ?: 0}%")
             }
         }
 
@@ -290,11 +302,9 @@ private fun ControlsCard(vm: AppViewModel, p: PrinterStatus) {
         }
         if (p.fans.size >= 3) {
             Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(P2SIcons.Fan, null, tint = P2SColors.Muted, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Quạt làm mát ${p.fans[0]}% · phụ ${p.fans[1]}% · buồng ${p.fans[2]}%", style = MaterialTheme.typography.bodySmall)
-            }
+            Text("Tốc độ quạt", style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            FanRows(vm, p)
         }
     }
 }

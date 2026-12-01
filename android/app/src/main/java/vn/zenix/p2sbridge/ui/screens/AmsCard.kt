@@ -189,6 +189,8 @@ private fun TraySheet(vm: AppViewModel, p: PrinterStatus, t: Tray, onClose: () -
 private fun DrySheet(vm: AppViewModel, ai: Int, a: Ams, onClose: () -> Unit) {
     var temp by remember { mutableFloatStateOf((if (a.dryTemp > 0) a.dryTemp else 55).toFloat()) }
     var hours by remember { mutableFloatStateOf((if (a.dryHours > 0) a.dryHours else 8).toFloat()) }
+    // filament type sent with the command (P2S firmware rejects drying without it)
+    var fil by remember { mutableStateOf(a.dryFil.ifEmpty { a.trays.firstOrNull { it.present }?.type?.substringBefore('-')?.ifEmpty { null } ?: "PLA" }) }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -207,19 +209,19 @@ private fun DrySheet(vm: AppViewModel, ai: Int, a: Ams, onClose: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
                     row.forEach { pr ->
                         val sel = temp.toInt() == pr.temp && hours.toInt() == pr.hours
-                        FilterChip(sel, { temp = pr.temp.toFloat(); hours = pr.hours.toFloat() },
+                        FilterChip(sel, { temp = pr.temp.toFloat(); hours = pr.hours.toFloat(); fil = pr.name.substringBefore(' ') },
                             { Text("${pr.name}\n${pr.temp}° · ${pr.hours}h", fontSize = 12.sp, lineHeight = 14.sp) }, Modifier.weight(1f))
                     }
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("Nhiệt độ: ${temp.toInt()}°C", style = MaterialTheme.typography.bodyMedium)
-            Slider(temp, { temp = it }, valueRange = 40f..65f, steps = 24)
+            Text("Nhựa: $fil · Nhiệt độ: ${temp.toInt()}°C", style = MaterialTheme.typography.bodyMedium)
+            Slider(temp, { temp = it }, valueRange = 45f..65f, steps = 19)
             Text("Thời gian: ${hours.toInt()} giờ", style = MaterialTheme.typography.bodyMedium)
             Slider(hours, { hours = it }, valueRange = 1f..24f, steps = 22)
             Spacer(Modifier.height(10.dp))
             Button({
-                vm.command("dry_start", "Đã gửi lệnh sấy ${temp.toInt()}°C trong ${hours.toInt()} giờ") { put("ams", ai); put("temp", temp.toInt()); put("hours", hours.toInt()) }
+                vm.command("dry_start", "Đã gửi lệnh sấy ${temp.toInt()}°C trong ${hours.toInt()} giờ") { put("ams", ai); put("temp", temp.toInt()); put("hours", hours.toInt()); put("fil", fil) }
                 onClose()
             }, Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(14.dp)) {
                 Icon(Icons.Rounded.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text(if (a.dryMin > 0) "Sấy lại với cài đặt này" else "Bắt đầu sấy")

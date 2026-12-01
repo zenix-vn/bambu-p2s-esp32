@@ -268,7 +268,7 @@ function queueTick(p) {
 // The sweep is chosen per print (options.harvest). It can be used once the checklist is confirmed and a
 // supervised dry run went fine.
 const harvestReady = () => { const h = settings.harvest; return !!(h.ack && h.dryRunOk); };
-const NOT_READY = 'Chức năng gạt vật chưa sẵn sàng: xác nhận checklist và chạy thử trong Nhật ký → Gạt vật';
+const NOT_READY = 'Chức năng gạt vật chưa sẵn sàng: xác nhận checklist và chạy thử (app: Cài đặt → Gạt vật, web: Nhật ký → Gạt vật)';
 const taskOf = (name) => String(name || '').replace(/(\.gcode)?\.3mf$/i, '');
 // remember which print carries a sweep (by its task name, persisted with the queue)
 function markHarvest(printerName) { state.queue.hv = { task: taskOf(printerName), at: now() }; saveQueue(); }
@@ -310,12 +310,38 @@ function harvestView(p) {
 // cannot be harvested (the caller decides whether to print without the sweep).
 function startHarvestCopy(meta, plate, options) {
   if (!harvestReady()) throw new Error(NOT_READY);
+  const src = path.join(FILES_DIR, meta.id + '.3mf');
+  if (harvest.analyze3mf(src, plate).harvested) {
+    const job = startCopy(meta, { print: true, plate, options });
+    markHarvest(job.printerName);
+    return job;
+  }
   const dst = path.join(FILES_DIR, `${meta.id}_h${plate}.3mf`);
   const r = harvest.inject3mf(path.join(FILES_DIR, meta.id + '.3mf'), dst, plate, settings.harvest);
   const job = startCopy(meta, { print: true, plate, options, filePath: dst, size: r.size });
   markHarvest(job.printerName);
   log(`Đã chèn quy trình gạt vật (${r.lanes} đường gạt) vào "${meta.name}"`);
   return job;
+}
+
+// Server file -> new server file <name>_harvest.gcode.3mf with the sweep in plate N (same thumbnails).
+function makeHarvestFile(meta, plate) {
+  if (!harvestReady()) throw new Error(NOT_READY);
+  if (HARVEST_NAME.test(meta.name)) throw new Error('File này đã là bản có gạt vật');
+  const id = uid();
+  const dst = path.join(FILES_DIR, id + '.3mf');
+  const r = harvest.inject3mf(path.join(FILES_DIR, meta.id + '.3mf'), dst, plate, settings.harvest);
+  for (const n of meta.thumbs || []) {
+    const f = path.join(FILES_DIR, `${meta.id}_p${n}.png`);
+    if (fs.existsSync(f)) fs.copyFileSync(f, path.join(FILES_DIR, `${id}_p${n}.png`));
+  }
+  const nm = { ...meta, id, name: harvestCopyName(meta.name), size: r.size, uploadedAt: now(), harvestOf: meta.id, harvestPlate: plate,
+    plates: (meta.plates || []).map((x) => ({ ...x, sliced: x.index === plate })) };
+  delete nm.slicedFrom;
+  fs.writeFileSync(path.join(FILES_DIR, id + '.json'), JSON.stringify(nm));
+  broadcast({ t: 'files_server', files: listFiles() });
+  log(`Đã tạo "${nm.name}" (plate ${plate}, ${r.lanes} đường gạt, nhựa ${(r.info.materials || []).join('/') || '?'})`);
+  return nm;
 }
 
 // USB file + sweep (background): download, patch, copy back as <name>_harvest.gcode.3mf and print that.
@@ -596,8 +622,11 @@ Object.assign(COMMANDS, {
     const t = Math.max(0, Math.min(15, +a.tray || 0));
     return { print: { sequence_id: seq(), command: 'ams_change_filament', target: t, ams_id: Math.floor(t / 4), slot_id: t % 4, curr_temp: 220, tar_temp: +a.temp || 220 } };
   },
-  dry_start: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: Math.min(65, Math.max(40, +a.temp || 55)),
-    cooling_temp: 45, duration: Math.min(24, Math.max(1, +a.hours || 6)), humidity: 0, mode: 1, rotate_tray: false } }),
+  // AMS 2 Pro drying. Firmware 01.02+ (P2S) answers "fail" unless filament + close_power_conflict are present;
+  // temp below 45 °C is ignored. Sending it again while drying overwrites the running settings.
+  dry_start: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: Math.min(65, Math.max(45, +a.temp || 55)),
+    cooling_temp: 45, duration: Math.min(24, Math.max(1, +a.hours || 6)), humidity: 0, mode: 1, rotate_tray: false,
+    filament: String(a.fil || '').replace(/[^A-Za-z0-9 +\-]/g, '').slice(0, 16), close_power_conflict: false } }),
   // set the filament of an AMS tray (type, colour, Bambu filament id, nozzle temperature range)
   ams_set: (a) => {
     const t = Math.max(0, Math.min(15, +a.tray || 0));
@@ -609,7 +638,23 @@ Object.assign(COMMANDS, {
       tray_info_idx: idx, tray_color: color.length === 6 ? color + 'FF' : color, tray_type: type, setting_id: '',
       nozzle_temp_min: Math.round(+a.tmin || 190), nozzle_temp_max: Math.round(+a.tmax || 240) } };
   },
-  dry_stop: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: 0, cooling_temp: 0, duration: 0, humidity: 0, mode: 0, rotate_tray: false } }),
+  // set one target temperature (like Bambu Studio, allowed while printing). P2S: nozzle ≤ 300 °C, bed ≤ 110 °C
+  temp: (a) => {
+    const lim = { nozzle: ['M104', 300], bed: ['M140', 110] }[a.target];
+    if (!lim) throw new Error('Chỉ đặt được nhiệt độ đầu phun hoặc bàn nhiệt');
+    const v = Math.round(+a.value);
+    if (!Number.isFinite(v) || v < 0 || v > lim[1]) throw new Error(`Nhiệt độ phải từ 0 đến ${lim[1]}°C`);
+    return { print: { sequence_id: seq(), command: 'gcode_line', param: `${lim[0]} S${v}\n` } };
+  },
+  // fan speed in % (P1 part cooling, P2 auxiliary, P3 chamber / exhaust), 10 % steps like Bambu Studio
+  fan: (a) => {
+    const f = +a.fan;
+    if (![1, 2, 3].includes(f)) throw new Error('Quạt không hợp lệ');
+    const pct = Math.min(100, Math.max(0, Math.round((+a.pct || 0) / 10) * 10));
+    return { print: { sequence_id: seq(), command: 'gcode_line', param: `M106 P${f} S${Math.round(pct * 2.55)}\n` } };
+  },
+  dry_stop: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: 0, cooling_temp: 0, duration: 0, humidity: 0, mode: 0, rotate_tray: false,
+    filament: '', close_power_conflict: false } }),
 });
 
 async function sendMqtt(payload) {
@@ -653,6 +698,7 @@ const PCACHE_DIR = path.join(DATA_DIR, 'pcache');
 fs.mkdirSync(PCACHE_DIR, { recursive: true });
 const PCACHE_KEEP = 4; // downloaded originals kept (least recently used are removed)
 const pcacheFile = (it) => path.join(PCACHE_DIR, crypto.createHash('sha1').update(`${it.path}|${it.size}|${it.date}`).digest('hex').slice(0, 16) + '.3mf');
+const HARVEST_NAME = /_harvest(\.gcode)?\.3mf$/i;
 const harvestCopyName = (name) => safeName(name.replace(/(_harvest)?(\.gcode)?\.3mf$/i, '') + '_harvest.gcode.3mf');
 
 async function printerItem(full) {
@@ -726,7 +772,7 @@ async function checkPrinterEntry(e) {
     const info = harvest.analyze3mf(file, e.plate);
     const why = info.harvested ? '' : harvest.checkHarvestable(info, settings.harvest);
     if (why) log(`Hàng đợi: "${e.name}" không gạt được: ${why}`, 'warn');
-    e.harvest = { ok: !why, reason: why, maxZ: info.maxZ, bbox: info.bbox, ...(info.harvested ? { builtIn: true } : {}) };
+    e.harvest = { ok: !why, reason: why, maxZ: info.maxZ, bbox: info.bbox, materials: info.materials, ...(info.harvested ? { builtIn: true } : {}) };
   } catch (err) {
     e.harvest = { ok: false, reason: err.message };
   }
@@ -863,8 +909,8 @@ function onDeviceMessage(raw) {
       const d = m.data || {};
       const p = d.print || d.system || d.info || {};
       if (p.command && p.command !== 'push_status') {
-        const res = p.result ? ` → ${p.result}${p.reason ? ' (' + p.reason + ')' : ''}` : '';
-        log(`Máy in phản hồi: ${p.command}${res}`, p.result && String(p.result).toLowerCase() !== 'success' ? 'warn' : 'info');
+        const res = p.result ? ` → ${p.result}${p.reason ? ' (' + p.reason + ')' : ''}${p.err_code ? ' mã ' + p.err_code : ''}` : '';
+        log(`Máy in phản hồi: ${p.command}${p.command === 'gcode_line' && p.param ? ' [' + String(p.param).trim().split('\n').join(' | ').slice(0, 80) + ']' : ''}${res}`, p.result && String(p.result).toLowerCase() !== 'success' ? 'warn' : 'info');
       }
       broadcast({ t: 'mqtt', data: d });
       break;
@@ -1124,7 +1170,9 @@ async function api(req, res, u, p) {
       return send(res, 409, { error: 'Đang có file khác được chép, hãy đợi' });
     const b = await readJson(req);
     if (b.print && b.options && b.options.harvest) return send(res, 200, publicJob(startHarvestCopy(meta, +b.plate || 1, b.options)));
-    return send(res, 200, publicJob(startCopy(meta, { print: b.print, plate: b.plate, options: b.options, printerName: b.printerName })));
+    const job = startCopy(meta, { print: b.print, plate: b.plate, options: b.options, printerName: b.printerName });
+    if (b.print && HARVEST_NAME.test(job.printerName)) markHarvest(job.printerName);
+    return send(res, 200, publicJob(job));
   }
   if ((mm = p.match(/^\/api\/jobs\/([0-9a-f]+)\/cancel$/)) && m === 'POST') {
     const job = state.jobs.find((j) => j.id === mm[1]);
@@ -1189,6 +1237,7 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
       return send(res, 200, { ok: true, harvest: 'preparing' });
     }
     await direct();
+    if (HARVEST_NAME.test(name)) markHarvest(name);
     return send(res, 200, { ok: true, payload });
   }
   if (p === '/api/printer/cmd' && m === 'POST') {
@@ -1201,7 +1250,7 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
     if (IDLE_ONLY.has(b.action) && busyPrinting()) throw new Error('Máy in đang in, không thể thực hiện lệnh này');
     if ((b.action === 'load' || b.action === 'unload') && b.confirm !== true) throw new Error('Cần xác nhận');
     await sendMqtt(f(b));
-    log(`Lệnh: ${b.action}${b.level ? ' ' + b.level : ''}${b.on !== undefined ? (b.on ? ' bật' : ' tắt') : ''}${b.line ? ' ' + b.line : ''}`);
+    log(`Lệnh: ${b.action}${b.level ? ' ' + b.level : ''}${b.target ? ` ${b.target} ${b.value}°` : ''}${b.fan ? ` P${b.fan} ${b.pct}%` : ''}${b.on !== undefined ? (b.on ? ' bật' : ' tắt') : ''}${b.line ? ' ' + b.line : ''}`);
     return send(res, 200, { ok: true });
   }
   if (p === '/api/printer/raw' && m === 'POST') {
@@ -1246,9 +1295,9 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
       if (!harvestReady()) throw new Error(NOT_READY);
       let info;
       try { info = harvest.analyze3mf(path.join(FILES_DIR, meta.id + '.3mf'), e.plate); } catch (err) { throw new Error('Không gạt được: ' + err.message); }
-      const why = harvest.checkHarvestable(info, settings.harvest);
+      const why = info.harvested ? '' : harvest.checkHarvestable(info, settings.harvest);
       if (why) throw new Error('Không gạt được: ' + why);
-      e.harvest = { ok: true, reason: '', maxZ: info.maxZ, bbox: info.bbox };
+      e.harvest = { ok: true, reason: '', maxZ: info.maxZ, bbox: info.bbox, materials: info.materials, ...(info.harvested ? { builtIn: true } : {}) };
     }
     state.queue.items.push(e);
     saveQueue();
@@ -1305,8 +1354,8 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
     if (JSON.stringify([h.leftX, h.clearYMin, h.clearYMax]) !== path0 && h.dryRunOk) { h.dryRunOk = false; log('Đã đổi vùng gạt: cần chạy thử lại'); }
     if (b.ack !== undefined) h.ack = !!b.ack;
     // geometry changed -> re-check queued files that asked for the sweep
-    for (const e of state.queue.items) if (e.harvest && e.harvest.maxZ != null && e.harvest.bbox)
-      { const why = harvest.checkHarvestable({ model: 'P2S', maxZ: e.harvest.maxZ, bbox: e.harvest.bbox, m18: 1 }, h); e.harvest.ok = !why; e.harvest.reason = why; }
+    for (const e of state.queue.items) if (e.harvest && !e.harvest.builtIn && e.harvest.maxZ != null && e.harvest.bbox)
+      { const why = harvest.checkHarvestable({ model: 'P2S', maxZ: e.harvest.maxZ, bbox: e.harvest.bbox, materials: e.harvest.materials, m18: 1 }, h); e.harvest.ok = !why; e.harvest.reason = why; }
     saveSettings(); saveQueue();
     broadcast({ t: 'settings', settings });
     return send(res, 200, { cfg: h, ready: harvestReady() });
@@ -1334,6 +1383,25 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
     saveSettings();
     log('Đã xác nhận chạy thử quy trình gạt đúng');
     return send(res, 200, { cfg: settings.harvest, ready: harvestReady() });
+  }
+  // can plate N of a server file be swept? (material, size, position) - the apps turn the switch on by themselves
+  if ((mm = p.match(/^\/api\/files\/([0-9a-f]+)\/harvest$/)) && m === 'GET') {
+    const meta = fileMeta(mm[1]);
+    if (!meta) throw new Error('Không tìm thấy file');
+    const plate = +u.searchParams.get('plate') || 1;
+    let info;
+    try { info = harvest.analyze3mf(path.join(FILES_DIR, meta.id + '.3mf'), plate); }
+    catch (err) { return send(res, 200, { ready: harvestReady(), ok: false, reason: err.message }); }
+    const why = info.harvested ? '' : harvest.checkHarvestable(info, settings.harvest);
+    return send(res, 200, { ready: harvestReady(), ok: !why, builtIn: !!info.harvested, reason: why, maxZ: info.maxZ, materials: info.materials || [] });
+  }
+  // write <name>_harvest.gcode.3mf next to the original (plate N patched), to print later or copy to the USB
+  if ((mm = p.match(/^\/api\/files\/([0-9a-f]+)\/harvest$/)) && m === 'POST') {
+    const meta = fileMeta(mm[1]);
+    if (!meta) throw new Error('Không tìm thấy file');
+    if (!harvestReady()) throw new Error(NOT_READY);
+    const b = await readJson(req);
+    return send(res, 200, makeHarvestFile(meta, +b.plate || 1));
   }
   if (p === '/api/harvest/preview' && m === 'GET') {
     const qe = state.queue.items.find((x) => x.id === u.searchParams.get('id'));
@@ -1465,12 +1533,20 @@ async function runSlice(job, meta, o) {
   }
   for (const [i, buf] of Object.entries(thumbs)) fs.writeFileSync(path.join(FILES_DIR, `${id}_p${i}.png`), buf);
   const name = safeName(meta.name.replace(/(\.gcode)?\.(3mf|stl|obj|step|stp)$/i, '') + '.gcode.3mf');
+  let hvNote = '';
   const nm = { id, name, size: out.length, uploadedAt: now(), plates: info.plates, thumbs: Object.keys(thumbs).map(Number), parseError: '', slicedFrom: meta.id,
     sliceSettings: { nozzle: o.nozzle, process: o.process, filament: o.filament, support: !!o.support } };
   fs.writeFileSync(path.join(FILES_DIR, id + '.json'), JSON.stringify(nm));
+  let resultId = id;
+  // "remove the part when done": add a _harvest copy of the sliced plate when it qualifies
+  if (o.harvest) {
+    const plate = (info.plates.find((x) => x.sliced) || {}).index || 1;
+    try { resultId = makeHarvestFile(nm, plate).id; hvNote = ' · có gạt vật'; }
+    catch (err) { hvNote = ' · không gạt được: ' + err.message; log(`Slice "${meta.name}": không chèn được quy trình gạt: ${err.message}`, 'warn'); }
+  }
   broadcast({ t: 'files_server', files: listFiles() });
   const pl = info.plates.find((x) => x.sliced) || {};
-  updateJob(job, { status: 'done', phase: `Xong sau ${Math.round((now() - t0) / 1000)} giây` + (pl.prediction ? ` · in khoảng ${Math.round(pl.prediction / 60)} phút` : ''), resultFileId: id });
+  updateJob(job, { status: 'done', phase: `Xong sau ${Math.round((now() - t0) / 1000)} giây` + (pl.prediction ? ` · in khoảng ${Math.round(pl.prediction / 60)} phút` : '') + hvNote, resultFileId: resultId });
   log(`Đã slice "${meta.name}" → ${name}`);
 }
 

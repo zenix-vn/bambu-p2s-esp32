@@ -55,7 +55,16 @@ data class UiState(
     val bedLevelingDefault: Boolean = true,
     /** part removal can be chosen when printing (checklist confirmed + dry run done, on the web app) */
     val harvestReady: Boolean = false,
+    /** settings.harvest from the server (checklist, dry run, sweep parameters) */
+    val harvestCfg: JSONObject? = null,
 )
+
+/** Can plate N of a server file be swept (material, size, position)? */
+data class HarvestCheck(val ready: Boolean, val ok: Boolean, val builtIn: Boolean, val reason: String, val materials: List<String>)
+
+/** Materials that come off a cooled PEI plate (same rule as the server): PLA, ABS, ASA and their variants. */
+val HARVEST_MATERIALS = listOf("PLA", "ABS", "ASA")
+fun harvestMaterialOk(type: String) = type.uppercase().trim().split('-', ' ', '_').first() in HARVEST_MATERIALS
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val api = Api(app)
@@ -141,11 +150,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     logs = (0 until (m.optJSONArray("log")?.length() ?: 0)).map { Parse.log(m.getJSONArray("log").getJSONObject(it)) },
                     bedLevelingDefault = m.optJSONObject("settings")?.optBoolean("defaultBedLeveling", true) ?: true,
                     harvestReady = harvestReady(m.optJSONObject("settings")),
+                    harvestCfg = m.optJSONObject("settings")?.optJSONObject("harvest"),
                     pmeta = m.optJSONObject("pmeta")?.let { o -> o.keys().asSequence().mapNotNull { k -> Parse.pmeta(o.optJSONObject(k))?.let { k to it } }.toMap() } ?: emptyMap(),
                 )
             }
             "status" -> _ui.update { it.copy(status = Parse.status(m.optJSONObject("status"))) }
-            "settings" -> _ui.update { it.copy(harvestReady = harvestReady(m.optJSONObject("settings"))) }
+            "settings" -> _ui.update { it.copy(harvestReady = harvestReady(m.optJSONObject("settings")), harvestCfg = m.optJSONObject("settings")?.optJSONObject("harvest")) }
             "device" -> _ui.update { it.copy(device = Parse.device(m.optJSONObject("device"))) }
             "job" -> {
                 val j = Parse.job(m.getJSONObject("job"))
@@ -231,11 +241,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return SlicerProfiles(list("processes"), list("filaments"))
     }
 
-    fun slice(f: ServerFile, nozzle: String, process: String, filament: String, support: Boolean, project: Boolean) = launchSafe {
+    fun slice(f: ServerFile, nozzle: String, process: String, filament: String, support: Boolean, project: Boolean, harvest: Boolean = false) = launchSafe {
         api.post("/api/files/${f.id}/slice", JSONObject().put("nozzle", nozzle).put("process", process).put("filament", filament)
-            .put("support", support).put("project", project))
-        toast("Đang slice trên server…")
+            .put("support", support).put("project", project).put("harvest", harvest))
+        toast(if (harvest) "Đang slice trên server, xong sẽ tự tạo bản có gạt vật…" else "Đang slice trên server…")
     }
+
+    // ------------------------------------------------------------ part removal (harvest)
+    suspend fun harvestCheck(f: ServerFile, plate: Int): HarvestCheck {
+        val j = api.get("/api/files/${f.id}/harvest?plate=$plate")
+        val mats = j.optJSONArray("materials")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        return HarvestCheck(j.optBoolean("ready"), j.optBoolean("ok"), j.optBoolean("builtIn"), j.optString("reason"), mats)
+    }
+
+    /** write <name>_harvest.gcode.3mf on the server and open it */
+    fun makeHarvestFile(f: ServerFile, plate: Int) = launchSafe {
+        val nf = Parse.serverFile(api.post("/api/files/${f.id}/harvest", JSONObject().put("plate", plate)))
+        _ui.update { s -> s.copy(files = listOf(nf) + s.files.filter { it.id != nf.id }) }
+        toast("Đã tạo ${nf.name}")
+        openFile.value = nf
+    }
+
+    private fun harvestUpdate(j: JSONObject) = j.optJSONObject("cfg")?.let { c -> _ui.update { it.copy(harvestCfg = c, harvestReady = j.optBoolean("ready")) } }
+
+    fun saveHarvest(done: String? = null, body: JSONObject.() -> Unit) = launchSafe {
+        harvestUpdate(api.post("/api/harvest", JSONObject().apply(body)))
+        done?.let { toast(it) }
+    }
+
+    fun harvestDryRun() = launchSafe {
+        val j = api.post("/api/harvest/dryrun", JSONObject().put("confirm", true))
+        toast("Đang chạy thử trên không (${j.optInt("lines")} lệnh). Theo dõi đầu in qua camera hoặc tại máy.")
+    }
+
+    fun harvestDryRunOk() = launchSafe { harvestUpdate(api.post("/api/harvest/dryrun-ok")); toast("Đã xác nhận, có thể dùng tự gạt vật") }
 
     fun deleteServerFile(f: ServerFile) = launchSafe { api.delete("/api/files/${f.id}") }
     fun cancelJob(j: Job) = launchSafe { api.post("/api/jobs/${j.id}/cancel") }

@@ -19,6 +19,22 @@
 const fs = require('fs');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { parse3mf } = require('./threemf');
+
+// Only materials that let go of a cooled PEI plate are swept: PLA and ABS / ASA (incl. -CF, -GF, Silk... variants).
+// PETG, TPU, PC, PA... stick hard or flex: pushing them drags the plate or does nothing.
+const MATERIALS = ['PLA', 'ABS', 'ASA'];
+const baseType = (t) => String(t || '').toUpperCase().trim().split(/[-\s_]/)[0];
+const materialOk = (t) => MATERIALS.includes(baseType(t));
+// filament types used by plate N of a .3mf (from Metadata/slice_info.config)
+function plateMaterials(file, plate) {
+  try {
+    const pl = parse3mf(file).plates.find((x) => x.index === +plate);
+    const fil = (pl && pl.filaments) || [];
+    const used = fil.filter((f) => !(f.used_g === 0 && f.used_m === 0));
+    return [...new Set((used.length ? used : fil).map((f) => String(f.type || '').trim()).filter(Boolean))];
+  } catch { return null; }
+}
 
 const DEFAULTS = {
   v: 2,                // settings layout (v2 = push to the left gap, chosen per print)
@@ -65,6 +81,11 @@ const margin = (maxZ) => (maxZ > 4 ? 35 : 10);
 function checkHarvestable(info, cfg) {
   if (info.harvested) return 'File đã có sẵn quy trình gạt (bản sao _harvest), không chèn thêm';
   if (!/P2S/i.test(info.model)) return `File slice cho máy "${info.model || '?'}", không phải P2S`;
+  if (info.materials) {
+    if (!info.materials.length) return 'Không đọc được loại nhựa của plate này';
+    const bad = info.materials.filter((t) => !materialOk(t));
+    if (bad.length) return `Nhựa ${bad.join(', ')} bám chặt tấm PEI, không tự gạt (chỉ ${MATERIALS.join(', ')})`;
+  }
   if (info.maxZ == null) return 'Không đọc được chiều cao vật in';
   if (!info.bbox) return 'Không đọc được vị trí vật trên bàn (cần bật "bed leveling" khi slice)';
   if (info.m18 < 0) return 'Không tìm thấy điểm kết thúc G-code (M18)';
@@ -189,7 +210,7 @@ function analyze3mf(file, plate) {
     const ents = readZip(fd, fs.fstatSync(fd).size);
     const g = ents.find((x) => x.name === `Metadata/plate_${plate}.gcode`);
     if (!g) throw new Error(`Không có G-code cho plate ${plate}`);
-    return analyzeGcode(entryText(fd, g));
+    return { ...analyzeGcode(entryText(fd, g)), materials: plateMaterials(file, plate) };
   } finally {
     fs.closeSync(fd);
   }
@@ -205,7 +226,7 @@ function inject3mf(src, dst, plate, cfg) {
     const ge = ents.find((x) => x.name === gName);
     if (!ge) throw new Error(`Không có G-code cho plate ${plate}`);
     const g = entryText(fd, ge);
-    const info = analyzeGcode(g);
+    const info = { ...analyzeGcode(g), materials: plateMaterials(src, plate) };
     const why = checkHarvestable(info, cfg);
     if (why) throw new Error(why);
     const newG = Buffer.from(g.slice(0, info.m18) + buildHarvest(info, cfg) + g.slice(info.m18), 'utf8');
@@ -255,4 +276,4 @@ function inject3mf(src, dst, plate, cfg) {
   }
 }
 
-module.exports = { DEFAULTS, migrate, analyzeGcode, analyze3mf, checkHarvestable, buildHarvest, inject3mf };
+module.exports = { MATERIALS, materialOk, DEFAULTS, migrate, analyzeGcode, analyze3mf, checkHarvestable, buildHarvest, inject3mf };

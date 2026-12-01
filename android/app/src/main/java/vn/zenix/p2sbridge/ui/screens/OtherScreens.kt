@@ -151,9 +151,10 @@ fun SettingsScreen(vm: AppViewModel, ui: UiState) {
                 InfoRow(Icons.Rounded.Sync, "Kết nối trực tiếp", if (ui.live) "Đang cập nhật" else "Đang kết nối lại…")
             }
         }
+        item { HarvestSettingsCard(vm, ui) }
         item {
             SectionCard(title = "Trên web") {
-                Text("Các cài đặt ít dùng (Telegram, tự gạt sản phẩm, cập nhật firmware, chia sẻ) nằm trên trang web.", style = MaterialTheme.typography.bodySmall)
+                Text("Các cài đặt ít dùng (Telegram, cập nhật firmware, chia sẻ) nằm trên trang web.", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(10.dp))
                 LinkRow(Icons.Rounded.OpenInBrowser, "Mở trang quản lý") { open("/") }
             }

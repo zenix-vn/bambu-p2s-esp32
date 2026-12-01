@@ -31,6 +31,9 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import vn.zenix.p2sbridge.data.*
 import vn.zenix.p2sbridge.ui.AppViewModel
+import vn.zenix.p2sbridge.ui.HARVEST_MATERIALS
+import vn.zenix.p2sbridge.ui.HarvestCheck
+import vn.zenix.p2sbridge.ui.harvestMaterialOk
 import vn.zenix.p2sbridge.ui.PrintOptions
 import vn.zenix.p2sbridge.ui.UiState
 import vn.zenix.p2sbridge.ui.components.*
@@ -345,6 +348,8 @@ private fun SliceSheet(vm: AppViewModel, ui: UiState, file: ServerFile, onClose:
     var filament by remember { mutableStateOf("") }
     var support by remember { mutableStateOf(false) }
     var project by remember { mutableStateOf(false) }
+    var hv by remember { mutableStateOf(ui.harvestReady) }
+    val hvMaterial = filament.isEmpty() || harvestMaterialOk(filament.removePrefix("Bambu ").removePrefix("Generic ").trim())
     LaunchedEffect(nozzle) {
         runCatching { vm.slicerProfiles(nozzle) }.onSuccess { p ->
             profiles = p
@@ -397,8 +402,20 @@ private fun SliceSheet(vm: AppViewModel, ui: UiState, file: ServerFile, onClose:
                         Text("Giữ cài đặt có sẵn trong file", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                         Switch(project, { project = it })
                     }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(P2SIcons.Sweep, null, tint = P2SColors.Muted, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Tự gạt vật khi in xong", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Switch(hv && ui.harvestReady && hvMaterial, { hv = it }, enabled = ui.harvestReady && hvMaterial)
+                    }
+                    Text(when {
+                        !ui.harvestReady -> "Chưa thiết lập: Cài đặt → Gạt vật khi in xong."
+                        !hvMaterial -> "Nhựa này bám chặt PEI, không tự gạt (chỉ ${HARVEST_MATERIALS.joinToString(", ")})."
+                        hv -> "Slice xong sẽ tạo thêm bản _harvest có sẵn quy trình gạt, in được cả khi chép vào USB."
+                        else -> "Tắt: dọn bàn bằng tay sau khi in."
+                    }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 32.dp))
                     Spacer(Modifier.height(18.dp))
-                    Button({ vm.slice(file, nozzle, process, filament, support, project); onClose() },
+                    Button({ vm.slice(file, nozzle, process, filament, support, project, hv && ui.harvestReady && hvMaterial); onClose() },
                         Modifier.fillMaxWidth().heightIn(min = 54.dp), shape = RoundedCornerShape(14.dp), enabled = process.isNotEmpty() && filament.isNotEmpty()) {
                         Icon(P2SIcons.Layers, null); Spacer(Modifier.width(8.dp)); Text("Slice")
                     }
@@ -451,11 +468,24 @@ fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?
     var flow by remember { mutableStateOf(false) }
     var vib by remember { mutableStateOf(false) }
     var hv by remember { mutableStateOf(false) }
+    // server files: ask the server (material, height, position); USB files: material only until downloaded
+    var check by remember(plate) { mutableStateOf<HarvestCheck?>(null) }
+    val hvName = Regex("""_harvest(\.gcode)?\.3mf$""", RegexOption.IGNORE_CASE).containsMatchIn(name)
+    val mats = fil.map { it.type }.filter { it.isNotBlank() }.distinct()
+    val badMat = mats.filterNot { harvestMaterialOk(it) }
+    if (file != null && ui.harvestReady) LaunchedEffect(file.id, plate) {
+        runCatching { vm.harvestCheck(file, plate) }.onSuccess { check = it; hv = it.ok }
+    }
+    if (file == null && ui.harvestReady) LaunchedEffect(sdPath, plate, mats) { hv = hvName || (mats.isNotEmpty() && badMat.isEmpty()) }
+    val hvAllowed = ui.harvestReady && when {
+        file != null -> check?.ok == true
+        else -> badMat.isEmpty()
+    }
 
     fun options(): PrintOptions {
         val full = if (fil.isNotEmpty()) MutableList(fil.maxOf { it.id }) { -1 }.also { m -> fil.forEachIndexed { i, f -> m[f.id - 1] = mapping.getOrElse(i) { -1 } } }
                    else listOfNotNull(trays.firstOrNull()?.idx)
-        return PrintOptions(useAms, full, level, timelapse, flow, vib, hv && ui.harvestReady)
+        return PrintOptions(useAms, full, level, timelapse, flow, vib, hv && hvAllowed)
     }
     fun plateNo() = if (plates.isEmpty()) plateText.toIntOrNull() ?: 1 else plate
 
@@ -510,15 +540,24 @@ fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?
             OptionRow(Icons.Rounded.Movie, "Timelapse", timelapse) { timelapse = it }
             OptionRow(Icons.Rounded.WaterDrop, "Hiệu chỉnh lưu lượng (flow)", flow) { flow = it }
             OptionRow(Icons.Rounded.Vibration, "Hiệu chỉnh rung (vibration)", vib) { vib = it }
-            OptionRow(P2SIcons.Sweep, "Tự gạt vật khi in xong", hv && ui.harvestReady, ui.harvestReady) { hv = it }
+            OptionRow(P2SIcons.Sweep, "Tự gạt vật khi in xong", hv && hvAllowed, hvAllowed) { hv = it }
             Text(
                 when {
-                    !ui.harvestReady -> "Chưa dùng được: xác nhận checklist và chạy thử trên web (Nhật ký → Gạt vật)."
-                    file == null -> "Chờ bàn nguội rồi đẩy vật sang khe trái. File trong USB sẽ được tải về, chèn quy trình gạt và chép lại thành bản sao _harvest."
-                    else -> "Chờ bàn nguội rồi đẩy vật sang khe trái (phía camera)."
+                    !ui.harvestReady -> "Chưa thiết lập: Cài đặt → Gạt vật khi in xong (checklist + chạy thử)."
+                    badMat.isNotEmpty() -> "Không tự gạt: nhựa ${badMat.joinToString(", ")} bám chặt PEI (chỉ ${HARVEST_MATERIALS.joinToString(", ")}). Dọn bàn bằng tay."
+                    file != null && check == null -> "Đang kiểm tra file…"
+                    file != null && check?.ok == false -> "Không tự gạt: ${check?.reason}"
+                    check?.builtIn == true || hvName -> "File đã có sẵn quy trình gạt (bản _harvest)."
+                    file == null -> "Chờ bàn nguội rồi đẩy vật sang khe trái. File trong USB sẽ được tải về, kiểm tra, chèn quy trình gạt và chép lại thành bản sao _harvest."
+                    else -> "Chờ bàn nguội rồi đẩy vật sang khe trái (phía camera)${if (mats.isNotEmpty()) " · nhựa ${mats.joinToString(", ")}" else ""}."
                 },
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 34.dp, bottom = 4.dp),
             )
+            if (file != null && check?.ok == true && check?.builtIn != true) TextButton({ vm.makeHarvestFile(file, plateNo()); onClose() },
+                Modifier.padding(start = 26.dp)) {
+                Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
+                Text("Tạo file 3mf có sẵn gạt vật (để chép vào USB / tải về)")
+            }
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (file != null) OutlinedButton({ vm.sendFile(file, false, plateNo(), options()); onClose() }, Modifier.weight(1f).heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {
