@@ -7,6 +7,18 @@ data class Tray(val present: Boolean, val type: String, val color: String, val r
 data class Ams(val humidity: Int, val humidityPct: Int, val temp: Double, val trays: List<Tray>)
 data class Problem(val module: String, val vi: String, val en: String, val code: String)
 
+/** Harvest (automatic part removal) progress from the server. `left` is seconds at [receivedAt]. */
+data class Harvest(
+    val phase: String,          // finishing | cooling | sweeping | done | next
+    val left: Int = 0,
+    val total: Int = 0,
+    val coolMin: Int = 0,
+    val next: String = "",
+    val receivedAt: Long = System.currentTimeMillis(),
+) {
+    fun leftNow(now: Long = System.currentTimeMillis()): Int = maxOf(0, left - ((now - receivedAt) / 1000).toInt())
+}
+
 data class PrinterStatus(
     val online: Boolean = false,
     val paused: Boolean = false,
@@ -36,6 +48,7 @@ data class PrinterStatus(
     val problems: List<Problem> = emptyList(),
     val heap: Int = 0,
     val rssi: Int = 0,
+    val hv: Harvest? = null,
 ) {
     val trays: List<Tray> get() = ams.flatMap { it.trays }
     val printing: Boolean get() = state == "RUNNING" || state == "PAUSE" || state == "PREPARE"
@@ -101,6 +114,7 @@ object Parse {
             nozzle = o.optDouble("nd", 0.0), task = o.str("task"), file = o.str("file"), ams = ams,
             problems = o.optJSONArray("problems").list { Problem(it.str("module"), it.str("vi"), it.str("en"), it.str("code")) },
             heap = o.optInt("heap"), rssi = o.optInt("rssi"),
+            hv = o.optJSONObject("hv")?.let { Harvest(it.str("phase"), it.optInt("left"), it.optInt("total"), it.optInt("coolMin"), it.str("next")) },
         )
     }
 
@@ -137,7 +151,7 @@ object Parse {
         return QueueState(
             o.optJSONArray("items").list {
                 val h = it.optJSONObject("harvest")
-                QueueItem(it.str("id"), it.str("source").ifEmpty { "server" }, it.str("fileId"), it.str("path"), it.str("name"), it.optInt("plate", 1), h?.optBoolean("ok"), h?.str("reason") ?: "")
+                QueueItem(it.str("id"), it.str("source").ifEmpty { "server" }, it.str("fileId"), it.str("path"), it.str("name"), it.optInt("plate", 1), h?.takeUnless { x -> x.optBoolean("pending") }?.optBoolean("ok"), h?.str("reason") ?: "")
             },
             o.optBoolean("waitingClear"), o.optBoolean("paused"), o.optLong("autoAt"),
         )

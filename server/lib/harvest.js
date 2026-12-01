@@ -33,11 +33,13 @@ function analyzeGcode(g) {
   const m = head.match(/G29 A\d X([\d.-]+) Y([\d.-]+) I([\d.]+) J([\d.]+)/) || g.match(/G29 A\d X([\d.-]+) Y([\d.-]+) I([\d.]+) J([\d.]+)/);
   const bbox = m ? { x0: +m[1], y0: +m[2], x1: +m[1] + +m[3], y1: +m[2] + +m[4] } : null;
   const m18 = g.lastIndexOf('\nM18');
-  return { model: model.trim(), maxZ: isNaN(maxZ) ? null : maxZ, bbox, m18: m18 >= 0 && g.length - m18 < 2000 ? m18 + 1 : -1 };
+  const harvested = g.includes('; ===== P2S Bridge harvest');  // already patched (a _harvest copy)
+  return { model: model.trim(), maxZ: isNaN(maxZ) ? null : maxZ, bbox, m18: m18 >= 0 && g.length - m18 < 2000 ? m18 + 1 : -1, harvested };
 }
 
 // Reasons why a file cannot be harvested automatically ('' = OK)
 function checkHarvestable(info, cfg) {
+  if (info.harvested) return 'File đã có sẵn quy trình gạt (bản sao _harvest), không chèn thêm';
   if (!/P2S/i.test(info.model)) return `File slice cho máy "${info.model || '?'}", không phải P2S`;
   if (info.maxZ == null) return 'Không đọc được chiều cao vật in';
   if (!info.bbox) return 'Không đọc được vị trí vật trên bàn (cần bật "bed leveling" khi slice)';
@@ -68,11 +70,18 @@ function buildHarvest(info, cfg, { dry = false, home = false } = {}) {
   L.push(`; parts X${r(b.x0)}..${r(b.x1)} Y${r(b.y0)}..${r(b.y1)} max_z ${info.maxZ}, ${xs.length} lanes`);
   if (home) L.push('G28 ; bed must be EMPTY');
   L.push('M400');
-  if (!dry && cfg.coolMin > 0) {
+  // M73 R = minutes left, reported back by the printer: the server derives the harvest phase from it
+  // (R >= 2: cooling, R = 1: sweeping, then R0). Sweeping takes well under a minute.
+  const cool = dry ? 0 : Math.max(0, Math.round(cfg.coolMin));
+  if (!dry) L.push(`M73 P100 R${cool + 1} ; P2S Bridge: harvest starts`);
+  if (cool > 0) {
     L.push('M106 P1 S255 ; part fan');
     L.push('M106 P2 S255 ; aux fan');
     L.push('M106 P3 S255 ; chamber fan');
-    for (let i = 0; i < Math.round(cfg.coolMin); i++) L.push(`M400 S60 ; cooling the PEI plate ${i + 1}/${Math.round(cfg.coolMin)} min`);
+    for (let i = 0; i < cool; i++) {
+      L.push(`M400 S60 ; cooling the PEI plate ${i + 1}/${cool} min`);
+      L.push(`M73 P100 R${cool - i}`);
+    }
     L.push('M106 P1 S0', 'M106 P2 S0', 'M106 P3 S0');
   }
   L.push('M211 X0 Y0 Z0 ; allow Y<0 (as in the stock start G-code)');
@@ -85,6 +94,7 @@ function buildHarvest(info, cfg, { dry = false, home = false } = {}) {
     L.push(`G1 Z${r(safeZ)} F900`);
   }
   L.push(`G1 X128 Y${r(backY)} F12000`);
+  if (!dry) L.push('M73 P100 R0');
   L.push('M211 X1 Y1 Z1');
   L.push('M400');
   L.push('; ===== end harvest =====');

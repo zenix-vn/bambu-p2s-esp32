@@ -37,6 +37,9 @@ fun stateLook(ui: UiState): StateLook {
         p == null -> StateLook("Đang tải…", P2SColors.Muted)
         p.paused -> StateLook("Đang chép file", P2SColors.Accent)
         !p.online -> StateLook("Mất kết nối máy in", P2SColors.Red)
+        p.hv?.phase == "finishing" -> StateLook("Đang kết thúc in", P2SColors.Accent)
+        p.hv?.phase == "cooling" -> StateLook("Chờ nguội để gạt", P2SColors.Green)
+        p.hv?.phase == "sweeping" -> StateLook("Đang gạt sản phẩm", P2SColors.Green)
         p.state == "RUNNING" -> StateLook("Đang in", P2SColors.Green)
         p.state == "PAUSE" -> StateLook("Tạm dừng", P2SColors.Yellow)
         p.state == "FINISH" -> StateLook("Hoàn tất", P2SColors.Accent)
@@ -71,6 +74,8 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
             }
         }) }
 
+        p.hv?.let { hv -> item { HarvestCard(hv) } }
+
         if (p.problems.isNotEmpty()) item { ProblemsCard(p) }
 
         item { CameraCard(vm, ui) }
@@ -97,6 +102,45 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
         item { ControlsCard(vm, p) }
         item { AdvancedCard(vm, p) { pending = it } }
         item { Spacer(Modifier.height(8.dp)) }
+    }
+}
+
+/** Harvest progress after the last layer: phase + a countdown that ticks locally every second. */
+@Composable
+private fun HarvestCard(hv: vn.zenix.p2sbridge.data.Harvest) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hv) { while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000) } }
+    val left = hv.leftNow(now)
+    val mmss = "%d:%02d".format(left / 60, left % 60)
+    val (title, text) = when (hv.phase) {
+        "finishing" -> "In xong, đang chạy G-code kết thúc" to "Sau đó chờ bàn nguội ${hv.coolMin} phút rồi tự gạt sản phẩm."
+        "cooling" -> "Đang chờ bàn nguội để gạt" to "Gạt lúc khoảng ${clock.format(Date(now + left * 1000L))}"
+        "sweeping" -> "Đang gạt sản phẩm" to "Đầu phun đi từ phía sau vật ra mép trước bàn."
+        "done" -> "Đã gạt sản phẩm" to "Kiểm tra camera để chắc bàn đã sạch."
+        "next" -> "Đã gạt sản phẩm" to "File kế tiếp \"${hv.next}\" sẽ tự in."
+        else -> return
+    }
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(P2SIcons.Sweep, null, tint = P2SColors.Green, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium)
+        }
+        if (hv.phase == "cooling" || hv.phase == "next") {
+            Spacer(Modifier.height(6.dp))
+            Text(if (hv.phase == "next") "$left giây" else mmss, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, color = P2SColors.Green)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium)
+        if (hv.phase == "cooling" && hv.total > 0) {
+            Spacer(Modifier.height(10.dp))
+            val done = (1f - left.toFloat() / hv.total).coerceIn(0f, 1f)
+            LinearProgressIndicator({ done }, Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = P2SColors.Green)
+        }
+        if (hv.phase == "sweeping") {
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = P2SColors.Green)
+        }
     }
 }
 

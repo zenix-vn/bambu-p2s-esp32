@@ -98,7 +98,7 @@ function updateJob(j, patch) {
   const before = j.status;
   Object.assign(j, patch, { updatedAt: now() });
   broadcast({ t: 'job', job: publicJob(j) });
-  if (j.type === 'upload' && before !== j.status && (j.status === 'done' || j.status === 'error')) notifier.onUpload(j);
+  if (j.type === 'upload' && !j.fetch && before !== j.status && (j.status === 'done' || j.status === 'error')) notifier.onUpload(j);
   if (j.queueEntry && before !== 'error' && j.status === 'error') {
     // put the file back at the front and stop the queue so nothing else starts unattended
     state.queue.items.unshift(j.queueEntry);
@@ -264,6 +264,39 @@ function queueTick(p) {
     [[{ text: '✅ Đã dọn bàn — in tiếp', callback_data: 'queue_go' }], [{ text: '⏸ Tạm dừng hàng đợi', callback_data: 'queue_pause' }]]).catch(() => {});
 }
 const harvestActive = () => { const h = settings.harvest; return !!(h.enabled && h.ack && h.dryRunOk); };
+
+// Where a harvested job is after its last layer, for the apps:
+//   finishing (stock end G-code) -> cooling (wait for the PEI plate) -> sweeping -> done -> next (auto-continue)
+// The harvest G-code reports minutes left with M73 R (cool+1 ... 1 = sweeping, 0 = done). `left` is seconds,
+// so phones do not depend on the server clock.
+const hvTrack = { remain: null, at: 0, cooled: false, doneAt: 0 };
+function harvestView(p) {
+  const q = state.queue;
+  const t = now();
+  if (q.autoAt && q.autoAt > t && !q.paused)
+    return { phase: 'next', left: Math.ceil((q.autoAt - t) / 1000), next: q.items[0]?.name || '' };
+  const cur = q.current;
+  const active = p && ['RUNNING', 'PAUSE'].includes(p.state);
+  if (!cur || !cur.harvest || !active || !(p.layers > 0 && p.layer >= p.layers && p.pct >= 100)) {
+    if (cur && cur.harvest && active) { hvTrack.remain = null; hvTrack.cooled = false; } // still printing
+    if (hvTrack.doneAt && p && p.state === 'FINISH' && t - hvTrack.doneAt < 30 * 60e3) return { phase: 'done', ago: Math.round((t - hvTrack.doneAt) / 1000) };
+    if (p && ['RUNNING', 'PREPARE'].includes(p.state)) hvTrack.doneAt = 0;
+    return null;
+  }
+  const r = +p.remain || 0;
+  if (r !== hvTrack.remain) { hvTrack.remain = r; hvTrack.at = t; }
+  const since = (t - hvTrack.at) / 1000;
+  const coolMin = Math.max(0, Math.round(settings.harvest.coolMin));
+  if (r >= 2) {
+    hvTrack.cooled = true;
+    return { phase: 'cooling', left: Math.max(0, Math.round((r - 1) * 60 - since)), total: coolMin * 60 };
+  }
+  if (r === 1 || hvTrack.cooled) {
+    hvTrack.doneAt = t; // shown as "done" once the printer reports FINISH
+    return { phase: 'sweeping' };
+  }
+  return { phase: 'finishing', coolMin };
+}
 setInterval(() => queueTick(state.status), 5000).unref();
 
 // called when a print closes in the history
@@ -278,6 +311,7 @@ function queueOnPrintEnd(rec) {
     if (q.items.length) tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\nLệnh in "${escHtml(cur.name)}" không hoàn tất. Kiểm tra máy in rồi bật lại hàng đợi.`).catch(() => {});
     return;
   }
+  if (cur.harvest) hvTrack.doneAt = now();
   if (cur.harvest && q.items.length && !q.paused) {
     const sec = Math.max(30, +settings.harvest.autoContinueSec || 90);
     q.autoAt = now() + sec * 1000;
@@ -298,18 +332,47 @@ function queueGo() {
   if (uploadBusy()) throw new Error('Đang có file khác được chép');
   const e = q.items[0];
   if (e.source === 'printer') {
-    // file already on the printer: just send the print command
-    const i = e.path.lastIndexOf('/');
     q.items.shift();
     q.waitingClear = false; q.paused = false; q.autoAt = 0;
     q.current = { name: e.name, harvest: false, at: now() };
     queueStarting = now();
     saveQueue();
-    log(`Hàng đợi: in "${e.path}" từ bộ nhớ máy in`);
-    sendPrint(printPayload(e.name, i > 0 ? e.path.slice(0, i) : '/', e.plate, e.options || {})).catch((err) => {
+    const fail = (err) => {
       q.items.unshift(e); q.paused = true; q.current = null; queueStarting = null; saveQueue();
-      tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\nGửi lệnh in lỗi: ${escHtml(err.message)}`).catch(() => {});
-    });
+      log(`Hàng đợi tạm dừng: ${err.message}`, 'error');
+      tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\n${escHtml(e.name)}: ${escHtml(err.message)}`).catch(() => {});
+    };
+    // print the file that is already on the printer
+    const direct = (harvested) => {
+      const i = e.path.lastIndexOf('/');
+      q.current.harvest = !!harvested;
+      saveQueue();
+      log(`Hàng đợi: in "${e.path}" từ bộ nhớ máy in`);
+      return sendPrint(printPayload(e.name, i > 0 ? e.path.slice(0, i) : '/', e.plate, e.options || {}));
+    };
+    if (!harvestActive()) { direct(false).catch(fail); return { printerName: e.name, id: e.id }; }
+    log(`Hàng đợi: chuẩn bị gạt sản phẩm cho "${e.path}" (tải về từ USB)`);
+    (async () => {
+      const it = await printerItem(e.path);
+      const file = await fetchPrinterFile(it, 'Tải từ USB & chèn gạt: ' + it.name);
+      const info = harvest.analyze3mf(file, e.plate);
+      if (info.harvested) return direct(true); // already a _harvest copy
+      const dst = file.replace(/\.3mf$/, `_h${e.plate}.3mf`);
+      let r;
+      try {
+        r = harvest.inject3mf(file, dst, e.plate, settings.harvest);
+      } catch (err) {
+        log(`Hàng đợi: không chèn được quy trình gạt (${err.message}), in file gốc, cần dọn bàn bằng tay`, 'warn');
+        return direct(false);
+      }
+      const name = harvestCopyName(it.name);
+      log(`Hàng đợi: đã chèn quy trình gạt sản phẩm (${r.lanes} lượt), chép bản sao "${name}" vào USB`);
+      q.current.harvest = true;
+      queueStarting = now();
+      saveQueue();
+      const job = startCopy({ id: 'usb', name, size: r.size, kind: 'print' }, { print: true, plate: e.plate, options: e.options, filePath: dst, size: r.size, printerName: name });
+      job.queueEntry = e;
+    })().catch(fail);
     return { printerName: e.name, id: e.id };
   }
   const meta = fileMeta(e.fileId);
@@ -407,7 +470,14 @@ function onStatusExtras(p) {
 // ---------------------------------------------------------------- printer file thumbnails
 let getRx = null;      // { id, idx, parts[] } while the device streams ranges of a printer file
 let binTarget = null;  // which receiver the next binary frames belong to
-async function deviceGet(filePath, ranges) {
+// one read at a time: thumbnails and USB downloads share the single range receiver
+let getLock = Promise.resolve();
+function deviceGet(filePath, ranges) {
+  const run = getLock.then(() => deviceGetNow(filePath, ranges));
+  getLock = run.catch(() => {});
+  return run;
+}
+async function deviceGetNow(filePath, ranges) {
   const id = uid();
   getRx = { id, idx: -1, parts: ranges.map(() => []) };
   try {
@@ -534,6 +604,94 @@ async function refreshPrinterFiles(dir) {
   return items;
 }
 
+// ---------------------------------------------------------------- harvest for print files on the printer's USB
+// The printer lets us read a file only in ranges (REST + RETR, at most 1 MB per device request), so a USB file is
+// downloaded once through the ESP32 and cached, checked and patched like a server file, then copied back under a
+// new name (<name>_harvest.gcode.3mf) and that copy is printed. The original file on the USB is never touched.
+const PCACHE_DIR = path.join(DATA_DIR, 'pcache');
+fs.mkdirSync(PCACHE_DIR, { recursive: true });
+const PCACHE_KEEP = 4; // downloaded originals kept (least recently used are removed)
+const pcacheFile = (it) => path.join(PCACHE_DIR, crypto.createHash('sha1').update(`${it.path}|${it.size}|${it.date}`).digest('hex').slice(0, 16) + '.3mf');
+const harvestCopyName = (name) => safeName(name.replace(/(_harvest)?(\.gcode)?\.3mf$/i, '') + '_harvest.gcode.3mf');
+
+async function printerItem(full) {
+  const i = full.lastIndexOf('/');
+  const dir = i > 0 ? full.slice(0, i) : '/';
+  const name = full.slice(i + 1);
+  let it = (state.printerFiles[dir]?.items || []).find((x) => x.n === name);
+  if (!it) it = (await refreshPrinterFiles(dir)).find((x) => x.n === name);
+  if (!it || !it.s) throw new Error('Không thấy file trên USB máy in');
+  return { path: full, name, size: it.s, date: it.m };
+}
+
+function prunePcache() {
+  const orig = fs.readdirSync(PCACHE_DIR).filter((f) => /^[0-9a-f]{16}\.3mf$/.test(f))
+    .map((f) => ({ f, t: fs.statSync(path.join(PCACHE_DIR, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+  for (const { f } of orig.slice(PCACHE_KEEP)) {
+    const base = f.slice(0, 16);
+    for (const g of fs.readdirSync(PCACHE_DIR)) if (g.startsWith(base)) fs.rmSync(path.join(PCACHE_DIR, g), { force: true });
+  }
+}
+
+const fetching = new Map(); // cache file -> pending download
+function fetchPrinterFile(it, title) {
+  const file = pcacheFile(it);
+  if (fs.existsSync(file) && fs.statSync(file).size === it.size) {
+    const t = new Date();
+    fs.utimesSync(file, t, t);
+    return Promise.resolve(file);
+  }
+  if (fetching.has(file)) return fetching.get(file);
+  const pr = (async () => {
+    if (!state.device.online) throw new Error('ESP32 đang offline');
+    if (uploadBusy()) throw new Error('Đang có file khác được chép, hãy đợi');
+    const job = newJob('upload', title, { fetch: true, printerName: it.name, size: it.size, progress: { done: 0, size: it.size } });
+    updateJob(job, { status: 'running', phase: 'Đang tải file từ USB máy in' });
+    const tmp = file + '.part';
+    const fd = fs.openSync(tmp, 'w');
+    const t0 = now();
+    try {
+      const CH = 1024 * 1024; // firmware limit per request
+      for (let off = 0; off < it.size; off += CH) {
+        const len = Math.min(CH, it.size - off);
+        const [buf] = await deviceGet(it.path, [[off, len]]);
+        if (!buf || buf.length !== len) throw new Error(`đọc thiếu dữ liệu tại byte ${off}`);
+        fs.writeSync(fd, buf, 0, len, off);
+        updateJob(job, { progress: { done: off + len, size: it.size } });
+      }
+      fs.closeSync(fd);
+      fs.renameSync(tmp, file);
+      prunePcache();
+      const sec = Math.max(1, Math.round((now() - t0) / 1000));
+      updateJob(job, { status: 'done', phase: `Đã tải về sau ${sec} giây` });
+      log(`Đã tải "${it.path}" từ USB máy in (${(it.size / 1048576).toFixed(1)} MB, ${sec} giây)`);
+      return file;
+    } catch (e) {
+      try { fs.closeSync(fd); } catch {}
+      fs.rmSync(tmp, { force: true });
+      updateJob(job, { status: 'error', err: 'Tải file từ USB lỗi: ' + e.message, phase: '' });
+      throw e;
+    }
+  })().finally(() => fetching.delete(file));
+  fetching.set(file, pr);
+  return pr;
+}
+
+// queue entry from the USB: download it, then record whether it can be harvested
+async function checkPrinterEntry(e) {
+  try {
+    const it = await printerItem(e.path);
+    const file = await fetchPrinterFile(it, 'Tải từ USB để kiểm tra gạt: ' + it.name);
+    const info = harvest.analyze3mf(file, e.plate);
+    const why = info.harvested ? '' : harvest.checkHarvestable(info, settings.harvest);
+    e.harvest = { ok: !why, reason: why, maxZ: info.maxZ, bbox: info.bbox, ...(info.harvested ? { builtIn: true } : {}) };
+  } catch (err) {
+    e.harvest = { ok: false, reason: err.message };
+  }
+  saveQueue();
+  return e.harvest;
+}
+
 // ---------------------------------------------------------------- uploads (server side storage)
 function safeName(n) {
   let s = String(n || 'model.3mf').normalize('NFC').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
@@ -653,6 +811,7 @@ function onDeviceMessage(raw) {
     case 'status':
       state.status = { ...m.p, rssi: m.rssi, heap: m.heap };
       state.status.problems = hms.describeStatus(state.status);
+      state.status.hv = harvestView(state.status);
       state.statusAt = now();
       broadcast({ t: 'status', status: state.status, at: state.statusAt });
       notifier.onStatus(state.status);
@@ -1017,11 +1176,15 @@ async function api(req, res, u, p) {
       const full = String(b.path || '');
       if (!/\.3mf$/i.test(full)) throw new Error('Cần file .3mf');
       const e = { id: uid(), source: 'printer', path: full, name: full.slice(full.lastIndexOf('/') + 1), plate: +b.plate || 1, options: b.options || {}, addedAt: now(),
-        harvest: { ok: false, reason: 'File nằm sẵn trong máy in, không chèn được quy trình gạt' } };
+        harvest: settings.harvest.enabled
+          ? { ok: false, pending: true, reason: 'Đang tải về từ USB để kiểm tra…' }
+          : { ok: false, reason: 'Chức năng gỡ vật đang tắt' } };
       state.queue.items.push(e);
       saveQueue();
       log(`Thêm vào hàng đợi (từ máy in): ${e.name} (plate ${e.plate})`);
-      queueTick(state.status);
+      // check first; the queue does not start anything while the download job runs
+      if (e.harvest.pending) checkPrinterEntry(e).finally(() => queueTick(state.status));
+      else queueTick(state.status);
       return send(res, 200, state.queue);
     }
     const meta = fileMeta(b.fileId);
@@ -1206,6 +1369,7 @@ async function runSlice(job, meta, o) {
   if (o.process) q.set('process', o.process);
   if (o.filament) q.set('filament', o.filament);
   if (o.project) q.set('project', '1');
+  if (o.plate) q.set('plate', o.plate);
   const r = await fetch(`${SLICER_URL}/slice?${q}`, {
     method: 'POST', body: fs.readFileSync(fileOnDisk(meta)), headers: { 'Content-Type': 'application/octet-stream' },
     signal: AbortSignal.timeout(16 * 60e3),

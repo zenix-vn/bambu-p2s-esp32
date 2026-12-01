@@ -51,7 +51,7 @@ function connectWs() {
     const m = JSON.parse(ev.data);
     switch (m.t) {
       case 'snapshot': Object.assign(S, m); renderAll(); break;
-      case 'status': S.status = m.status; S.statusAt = m.at; renderStatus(); break;
+      case 'status': S.status = m.status; S.statusAt = m.at; S.hvAt = Date.now(); renderStatus(); break;
       case 'device': S.device = m.device; renderStatus(); renderDevice(); renderFw(); break;
       case 'job': {
         const i = S.jobs.findIndex((j) => j.id === m.job.id);
@@ -108,7 +108,10 @@ function renderStatus() {
   else if (!S.status) [txt, col] = ['ĐANG TẢI…', '#8a94a6'];
   else if (p.paused) [txt, col] = ['ĐANG CHÉP FILE', '#38bdf8'];
   else if (!p.online) [txt, col] = ['MÁY IN MẤT KẾT NỐI', '#ef4444'];
+  const hvLabel = { finishing: ['ĐANG KẾT THÚC IN', '#38bdf8'], cooling: ['CHỜ NGUỘI ĐỂ GẠT', '#22c55e'], sweeping: ['ĐANG GẠT SẢN PHẨM', '#22c55e'] }[p.hv && p.hv.phase];
+  if (devOn && p.online && hvLabel) [txt, col] = hvLabel;
   const chip = $('#stateChip'); chip.textContent = txt; chip.style.color = col;
+  renderHvLive();
   $('#task').textContent = p.task || '(chưa có lệnh in)';
   const pct = p.pct || 0;
   $('#pct').textContent = pct + '%';
@@ -494,12 +497,33 @@ function renderQueue() {
       : S.files.find((y) => y.id === x.fileId);
     const tp = f && f.thumbs.length ? (f.thumbs.includes(x.plate) ? x.plate : f.thumbs[0]) : null;
     return `<div class="it">${tp ? `<img src="${f.printer ? pThumb(x.path, tp) : `/api/files/${f.id}/thumb/${tp}`}">` : '<img>'}
-      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? (f.printer ? ' · trong máy in' : ' · ' + mb(f.size)) : ' · file đã bị xoá'}${x.harvest ? (x.harvest.ok ? ' · ' + ic('sweep') + ' tự gạt được' : ' · ' + ic('hand') + ' dọn tay: ' + esc(x.harvest.reason)) : ''}</small></div>
+      <div class="nm">${i + 1}. ${esc(x.name)}<small>plate ${x.plate}${f ? (f.printer ? ' · trong máy in' : ' · ' + mb(f.size)) : ' · file đã bị xoá'}${x.harvest ? (x.harvest.pending ? ' · ' + ic('sweep') + ' đang kiểm tra để gạt…' : x.harvest.ok ? ' · ' + ic('sweep') + ' tự gạt được' : ' · ' + ic('hand') + ' dọn tay: ' + esc(x.harvest.reason)) : ''}</small></div>
       ${i ? `<button class="btn small" data-qup="${x.id}">${ic('up')}</button>` : ''}<button class="btn small" data-qdel="${x.id}">${ic('close')}</button></div>`;
   }).join('') : '<p class="muted small">Hàng đợi trống. Thêm file bằng nút "Hàng đợi" khi mở file để in.</p>';
   $('#queueList').querySelectorAll('[data-qdel]').forEach((b) => (b.onclick = act(async () => { S.queue = await api('/api/queue/' + b.dataset.qdel, { method: 'DELETE' }); renderQueue(); })));
   $('#queueList').querySelectorAll('[data-qup]').forEach((b) => (b.onclick = act(async () => { S.queue = await api(`/api/queue/${b.dataset.qup}/up`, { method: 'POST' }); renderQueue(); })));
 }
+// harvest progress on the status card (phase from the server, counted down locally)
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function renderHvLive() {
+  const hv = (S.status || {}).hv;
+  const box = $('#hvLive');
+  if (!hv || !S.device.online) return box.classList.add('hidden');
+  const left = Math.max(0, (hv.left || 0) - (Date.now() - (S.hvAt || Date.now())) / 1000);
+  const head = (t) => `<div class="hvt">${ic('sweep')} ${t}</div>`;
+  let html = '';
+  if (hv.phase === 'finishing') html = head('In xong, máy đang chạy G-code kết thúc') + `Sau đó chờ bàn nguội ${hv.coolMin} phút rồi tự gạt sản phẩm.`;
+  else if (hv.phase === 'cooling') {
+    const pct = hv.total ? Math.min(100, 100 * (1 - left / hv.total)) : 0;
+    html = head('Đang chờ bàn nguội để gạt') + `<div class="hvc">${mmss(left)}</div>Gạt lúc khoảng ${new Date(Date.now() + left * 1000).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}<div class="bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+  } else if (hv.phase === 'sweeping') html = head('Đang gạt sản phẩm ra phía trước…') + 'Đầu phun đi từ phía sau vật ra mép trước bàn.';
+  else if (hv.phase === 'done') html = head('Đã gạt sản phẩm') + 'Kiểm tra camera để chắc bàn đã sạch.';
+  else if (hv.phase === 'next') html = head('Đã gạt sản phẩm') + `<div class="hvc">${Math.ceil(left)} giây</div>File kế tiếp <b>${esc(hv.next)}</b> sẽ tự in.`;
+  box.innerHTML = html;
+  box.classList.toggle('hidden', !html);
+}
+setInterval(renderHvLive, 1000);
+
 // auto-continue countdown after a harvested print
 setInterval(() => {
   const q = S.queue || {};
@@ -521,6 +545,8 @@ function renderHarvest(r) {
   document.querySelectorAll('.hvck').forEach((c) => (c.checked = c.checked || h.ack));
   $('#hvOn').checked = !!h.enabled;
   $('#hvOn').disabled = !(h.ack && h.dryRunOk);
+  const why = [!h.ack && 'tick đủ 4 ô trong checklist', !h.dryRunOk && 'chạy thử rồi bấm "Đường đi đúng"'].filter(Boolean);
+  $('#hvWhy').textContent = why.length ? 'Để bật được: ' + why.join(', ') + '.' : '';
   $('#hvState').textContent = S.hv.active ? '— đang BẬT' : h.dryRunOk ? '— tắt (đã chạy thử)' : '— tắt (chưa chạy thử)';
   $('#hvState').style.color = S.hv.active ? '#22c55e' : '';
 }
