@@ -6,6 +6,7 @@ Runs inside the p2s-slicer container (only reachable from the P2S Bridge server 
   GET  /profiles?nozzle=0.4            -> {"processes": [...], "filaments": [...]}
   POST /slice?name=model.stl&nozzle=0.4&process=0.20mm Standard @BBL P2S
              &filament=Bambu PLA Basic @BBL P2S&support=0|1&project=0|1
+             &plate=Textured PEI Plate (default) | Cool Plate | Engineering Plate | High Temp Plate | Supertack Plate
        body: the model (.stl/.obj/.step/.3mf)  ->  sliced .gcode.3mf
        response header X-Slice-Result: JSON from Bambu Studio's result.json (url-encoded)
 """
@@ -24,6 +25,7 @@ PROFILES = "/opt/bambu/resources/profiles/BBL"
 MAX_BODY = 300 * 1024 * 1024
 TIMEOUT = 15 * 60
 NOZZLES = ("0.2", "0.4", "0.6", "0.8")
+BED_TYPES = ("Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Supertack Plate")
 lock = threading.Lock()  # one slice at a time
 
 
@@ -49,6 +51,53 @@ def preset_file(kind, name):
     if os.path.realpath(p).startswith(os.path.realpath(os.path.join(PROFILES, kind))) and os.path.isfile(p):
         return p
     raise ValueError(f"không có profile {kind}: {name}")
+
+
+def find_preset(kind, name):
+    """path of the system preset called `name` (file name normally equals the preset name)"""
+    d = os.path.join(PROFILES, kind)
+    p = os.path.join(d, name + ".json")
+    if os.path.isfile(p):
+        return p
+    for f in os.listdir(d):
+        if f.endswith(".json"):
+            try:
+                with open(os.path.join(d, f)) as fh:
+                    if json.load(fh).get("name") == name:
+                        return os.path.join(d, f)
+            except (OSError, ValueError):
+                pass
+    raise ValueError(f"không có profile {kind}: {name}")
+
+
+def flat_preset(kind, name, depth=0):
+    """A system preset with its whole "inherits" chain and its "include" templates merged in.
+
+    The CLI does not resolve "include" (the P2S machine presets take their start/end G-code from
+    "... template machine_start_gcode" files that way), so loading the preset file directly gives the
+    generic fallback G-code: no bed heating, no bed leveling, no purge. Flatten it ourselves."""
+    if depth > 12:
+        raise ValueError(f"profile {kind} lồng quá sâu: {name}")
+    with open(find_preset(kind, name)) as f:
+        own = json.load(f)
+    out = flat_preset(kind, own["inherits"], depth + 1) if own.get("inherits") else {}
+    for inc in own.get("include") or []:
+        out.update({k: v for k, v in flat_preset(kind, inc, depth + 1).items() if k not in ("name", "instantiation")})
+    out.update({k: v for k, v in own.items() if k not in ("inherits", "include")})
+    return out
+
+
+def write_flat(work, kind, name, extra=None):
+    d = flat_preset(kind, name)
+    # "from" must stay "system": the CLI refuses user presets as "process not compatible with printer"
+    d.update({"type": kind, "name": d.get("name", name), "from": "system", "inherits": "", "instantiation": "true"})
+    d.pop("setting_id", None)
+    if extra:
+        d.update(extra)
+    path = os.path.join(work, kind + ".json")
+    with open(path, "w") as f:
+        json.dump(d, f)
+    return path, d
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -105,23 +154,26 @@ class Handler(BaseHTTPRequestHandler):
             nozzle = q.get("nozzle", "0.4")
             if nozzle not in NOZZLES:
                 raise ValueError("nozzle")
-            machine = preset_file("machine", f"Bambu Lab P2S {nozzle} nozzle")
+            machine_name = f"Bambu Lab P2S {nozzle} nozzle"
             cmd = [BAMBU, "--slice", "0", "--outputdir", work, "--export-3mf", "out.gcode.3mf"]
             use_project = q.get("project") == "1" and ext == ".3mf"
             if not use_project:
-                process = q.get("process") or presets("process", nozzle)[0]
+                bed = q.get("plate") or "Textured PEI Plate"
+                if bed not in BED_TYPES:
+                    raise ValueError("plate")
+                machine, mcfg = write_flat(work, "machine", machine_name, {"curr_bed_type": bed})
+                process = q.get("process") or mcfg.get("default_print_profile") or presets("process", nozzle)[0]
                 preset_file("process", process)  # validate
-                override = {
-                    "type": "process", "name": "P2S Bridge", "inherits": process, "from": "User",
-                    "compatible_printers": [f"Bambu Lab P2S {nozzle} nozzle"], "compatible_printers_condition": "",
+                pextra = {
+                    "compatible_printers": [machine_name], "compatible_printers_condition": "",
                     "enable_support": "1" if q.get("support") == "1" else "0",
                 }
                 if q.get("support") == "1":
-                    override["support_type"] = "tree(auto)"
-                ov = os.path.join(work, "process.json")
-                with open(ov, "w") as f:
-                    json.dump(override, f)
-                fil = preset_file("filament", q.get("filament") or f"Bambu PLA Basic @BBL P2S" + ("" if nozzle == "0.4" else f" {nozzle} nozzle"))
+                    pextra["support_type"] = "tree(auto)"
+                ov, _ = write_flat(work, "process", process, pextra)
+                fname = q.get("filament") or f"Bambu PLA Basic @BBL P2S" + ("" if nozzle == "0.4" else f" {nozzle} nozzle")
+                preset_file("filament", fname)  # validate
+                fil, _ = write_flat(work, "filament", fname, {"compatible_printers": [machine_name], "compatible_printers_condition": ""})
                 cmd += ["--load-settings", f"{machine};{ov}", "--load-filaments", fil]
                 if ext != ".3mf":
                     cmd += ["--arrange", "1", "--orient", "1"]
