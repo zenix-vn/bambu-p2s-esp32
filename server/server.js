@@ -50,7 +50,7 @@ if (!fs.existsSync(secretFile)) fs.writeFileSync(secretFile, crypto.randomBytes(
 const SECRET = fs.readFileSync(secretFile, 'utf8').trim();
 const settingsFile = path.join(DATA_DIR, 'settings.json');
 const settings = Object.assign(
-  { urlMode: 'sdcard', defaultBedLeveling: true, defaultTimelapse: false, defaultFlowCali: false, defaultVibrationCali: false,
+  { urlMode: 'ftp', defaultBedLeveling: true, defaultTimelapse: false, defaultFlowCali: false, defaultVibrationCali: false,
     filamentPrice: 350000, autoLightOffMin: 0, amsHumidityAlert: 40 },
   fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {}
 );
@@ -306,7 +306,7 @@ function queueGo() {
     queueStarting = now();
     saveQueue();
     log(`Hàng đợi: in "${e.path}" từ bộ nhớ máy in`);
-    sendMqtt(printPayload(e.name, i > 0 ? e.path.slice(0, i) : '/', e.plate, e.options || {})).catch((err) => {
+    sendPrint(printPayload(e.name, i > 0 ? e.path.slice(0, i) : '/', e.plate, e.options || {})).catch((err) => {
       q.items.unshift(e); q.paused = true; q.current = null; queueStarting = null; saveQueue();
       tg.notify(null, `⚠ <b>Hàng đợi tạm dừng</b>\nGửi lệnh in lỗi: ${escHtml(err.message)}`).catch(() => {});
     });
@@ -508,6 +508,21 @@ async function sendMqtt(payload) {
   return r;
 }
 
+// A pending print_error (e.g. HMS 0500_4002) makes the printer refuse every project_file
+// with "ERROR STATE" until it is cleared, so clear it first when the last status shows one.
+async function sendPrint(payload) {
+  const err = +(state.status && state.status.err) || 0;
+  if (err && !busyPrinting()) {
+    try {
+      await sendMqtt({ print: { sequence_id: seq(), command: 'clean_print_error', subtask_id: '0', print_error: err } });
+      log(`Đã xoá lỗi máy in ${err.toString(16).padStart(8, '0').replace(/^(.{4})/, '$1_')} trước khi in`);
+      state.status.err = 0;
+      await new Promise((r) => setTimeout(r, 1500));
+    } catch (e) { log('Xoá lỗi máy in thất bại: ' + e.message, 'warn'); }
+  }
+  return sendMqtt(payload);
+}
+
 async function refreshPrinterFiles(dir) {
   const id = uid();
   const r = await deviceRequest({ t: 'ls', id, path: dir }, 45000);
@@ -606,7 +621,7 @@ async function onDeviceDone(job, m) {
   if (job.print) {
     try {
       await new Promise((r) => setTimeout(r, 1500)); // let the printer settle after the upload
-      await sendMqtt(printPayload(job.printerName, '/', job.print.plate, job.print));
+      await sendPrint(printPayload(job.printerName, '/', job.print.plate, job.print));
       updateJob(job, { status: 'done', phase: 'Đã gửi lệnh in' });
       log(`Đã gửi lệnh in "${job.printerName}" (plate ${job.print.plate})`);
     } catch (e) {
@@ -960,7 +975,7 @@ async function api(req, res, u, p) {
     const name = full.slice(i + 1);
     if (!name.toLowerCase().endsWith('.3mf')) throw new Error('Cần file .3mf');
     const payload = printPayload(name, dir, +b.plate || 1, b.options || {});
-    await sendMqtt(payload);
+    await sendPrint(payload);
     log(`Đã gửi lệnh in "${full}" (plate ${+b.plate || 1})`);
     return send(res, 200, { ok: true, payload });
   }
