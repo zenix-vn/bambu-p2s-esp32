@@ -1,125 +1,301 @@
-# P2S Bridge — ESP32-C3 + màn hình cho Bambu Lab P2S
+# P2S Bridge — remote control for the Bambu Lab P2S
 
-ESP32-C3 (màn hình ST7789 320×240) nằm cùng mạng LAN với máy in P2S (Developer mode), đọc trạng thái
-máy in qua MQTT/FTPS và nối với server internet `https://bambu.zenix.vn`, để điện thoại có thể:
-
-- xem trạng thái (tiến độ, thời gian còn lại, nhiệt độ, quạt, AMS, cảnh báo HMS)
-- tạm dừng / tiếp tục / dừng, bật tắt đèn, đổi tốc độ, gửi G-code
-- tải file `.3mf` (đã slice) lên → chép vào thẻ nhớ máy in → in ngay (chọn plate, map khay AMS, tuỳ chọn)
-- duyệt / in / xoá file có sẵn trên thẻ nhớ
+**[English](#english)** · **[Tiếng Việt](#tiếng-việt)**
 
 ```
-Điện thoại ──HTTPS──> bambu.zenix.vn (Node.js, Docker) <──WSS── ESP32-C3 ──MQTT/FTPS (LAN)──> P2S
+Phone / browser ──HTTPS──> Server (Node.js, Docker) <──WSS── ESP32-C3 + screen ──MQTT / FTPS (LAN)──> Bambu Lab P2S
 ```
 
-## Thư mục
+---
 
-| Đường dẫn | Nội dung |
+## English
+
+An ESP32-C3 with a 320×240 ST7789 screen sits on the same LAN as a Bambu Lab P2S (Developer / LAN mode).
+It reads the printer over MQTT and FTPS and keeps a WebSocket connection to your own internet server,
+so you can watch and drive the printer from anywhere — web app (PWA), Android app or Telegram — without Bambu Cloud.
+
+### Features
+
+- **Live status**: progress, time left, layers, temperatures, fans, AMS trays and humidity, HMS errors with descriptions.
+- **Controls**: pause / resume / stop (with confirmation), chamber light, speed level, G-code console,
+  preheat / cool down / home, AMS load / unload, AMS drying.
+- **Printing from three sources**: a file from your phone, a file stored on the server, or a file already on
+  the printer's USB drive (with plate thumbnails). Choose plate, AMS tray mapping, bed leveling, timelapse, calibrations.
+- **Server-side slicing**: upload `.stl / .obj / .step` (or an unsliced `.3mf`), pick quality, filament and supports;
+  Bambu Studio CLI produces a ready `.gcode.3mf`.
+- **Print queue** with optional **automatic part removal (harvest)** between jobs.
+- **History** with filament use and cost.
+- **Camera snapshots** (key frames from the printer's RTSPS stream).
+- **Telegram notifications** with photos; bot commands `/status`, `/anh` (photo).
+- **Read-only share links** for status + camera.
+- **ESP32 screen**: printing (progress ring, thumbnail, finish time), idle clock, done / error, file copy,
+  connection problems, setup and info screens with QR codes.
+- **OTA firmware updates** from the web app, with automatic rollback.
+
+### Repository layout
+
+| Path | Contents |
 |---|---|
-| `firmware/` | Firmware ESP-IDF 5.5 (PlatformIO). `main/secrets.h` chứa WiFi/access code/token (không commit) |
-| `server/` | Server Node.js + web app (PWA) cho điện thoại, Dockerfile, docker-compose |
-| `tools/gen_fonts.py` | Sinh font bitmap có dấu tiếng Việt (DejaVu Sans) cho màn hình |
-| `backup/original_flash_4MB.bin` | Bản sao lưu firmware cũ ("Zenix Clock") |
+| `firmware/` | ESP-IDF 5.5 firmware (PlatformIO). Copy `main/secrets.example.h` to `main/secrets.h` (git-ignored). Version in `version.txt`. |
+| `server/` | Node.js server + web app (`public/`), Dockerfile, `docker-compose.yml`, `.env.example` |
+| `server/slicer/` | Bambu Studio CLI container used for slicing (internal only) |
+| `android/` | Android app (Kotlin, Jetpack Compose, Material 3) |
+| `tools/gen_fonts.py` | Generates the screen fonts (Inter, with Vietnamese glyphs) and icons |
 
-## Phần cứng (đọc ra từ firmware cũ)
+### Requirements
 
-ST7789 320×240 ngang: SCLK=GPIO2, MOSI=GPIO10, CS=GPIO7, DC=GPIO4, RST=GPIO5, SPI 40 MHz, invert màu.
-Nút BOOT = GPIO9: **nhấn** = trang thông tin thiết bị, **giữ 5 giây** = chế độ cấu hình
-(WiFi `P2S-Bridge-XXXX`, mật khẩu `12345678`, mở `http://192.168.4.1`).
-Trang cấu hình cũng mở được ở `http://<IP của ESP32>/` khi đã vào mạng.
+- Bambu Lab P2S with **LAN mode + Developer mode** enabled; note its IP, serial number and access code.
+- ESP32-C3 board with ST7789 320×240 (pins below), 4 MB flash.
+- A Linux server with Docker and a domain with HTTPS (reverse proxy must pass WebSockets on `/ws/`).
+- To build: PlatformIO (firmware), Android Studio / JDK 17 (app).
 
-## Build & nạp firmware
+### 1. Server
+
+```bash
+cd server
+cp .env.example .env        # set ADMIN_PASSWORD (web login) and DEVICE_TOKEN (shared with the ESP32)
+docker compose up -d --build   # listens on 127.0.0.1:8460
+```
+
+Put a reverse proxy with HTTPS in front of `127.0.0.1:8460` (including WebSocket upgrade on `/ws/`).
+Data (uploaded files, history, settings, Telegram config) lives in `server/data/`.
+
+Updating a remote server from your machine:
+
+```bash
+cd server && tar czf - --exclude=node_modules --exclude=data --exclude=.env . | \
+  ssh -p <SSH_PORT> <server> "cd /opt/p2s-bridge && tar xzf - && docker compose up -d --build"
+```
+
+### 2. Firmware
+
+Hardware (ST7789, landscape): SCLK=GPIO2, MOSI=GPIO10, CS=GPIO7, DC=GPIO4, RST=GPIO5, SPI 40 MHz, inverted colors.
+BOOT button = GPIO9.
 
 ```powershell
 cd firmware
-pio run                     # build
-pio run -t upload           # nạp (COM5)
+copy main\secrets.example.h main\secrets.h   # optional defaults: WiFi, printer IP/serial/access code, server URL, token
+pio run                 # build
+pio run -t upload       # flash over USB (first time only)
 ```
-Nạp nhanh chỉ phần app: `python -m esptool --chip esp32c3 --port COM5 write-flash -z 0x10000 .pio/build/p2s_bridge/firmware.bin`
-Khôi phục firmware cũ: `python -m esptool --chip esp32c3 --port COM5 write-flash 0x0 backup/original_flash_4MB.bin`
 
-## Server (VPS: `ssh -p <SSH_PORT> <vps>`)
+**First setup on the device**: hold **BOOT for 5 s** → the ESP32 opens WiFi `P2S-Bridge-XXXX`
+(password `12345678`) → browse to `http://192.168.4.1` and enter WiFi, printer IP, serial, access code,
+server URL `wss://your-domain/ws/device` and the `DEVICE_TOKEN`.
+Once on your network, the same page is at `http://<esp32-ip>/`. A short press on BOOT shows the info screen.
 
-- Code: `/opt/p2s-bridge`, chạy `docker compose up -d --build` → `127.0.0.1:8460`
-- `.env`: `ADMIN_PASSWORD` (mật khẩu web), `DEVICE_TOKEN` (trùng `DEF_DEVICE_TOKEN` trong firmware)
-- OpenLiteSpeed vhost: `/usr/local/lsws/conf/vhosts/bambu.zenix.vn/` (proxy + websocket `/ws/`),
-  chứng chỉ Let's Encrypt (certbot webroot, tự gia hạn)
-- Cập nhật server từ máy này:
-  ```bash
-  cd server && tar czf - --exclude=node_modules --exclude=data --exclude=.env . | \
-    ssh -p <SSH_PORT> <vps> "cd /opt/p2s-bridge && tar xzf - && docker compose up -d --build"
-  ```
+**OTA updates**: bump `firmware/version.txt`, run `pio run`, then in the web app go to
+**Log → ESP32 firmware**, upload `firmware/.pio/build/p2s_bridge/firmware.bin` and press **Cập nhật ESP32** (Update ESP32).
+If the new build cannot reach the server within 5 minutes, the ESP32 rolls back to the previous one.
 
-## Thông báo Telegram
+### 3. Using it
 
-Tab **Nhật ký → Thông báo Telegram**: tạo bot với @BotFather, dán token, bấm Start trong bot rồi bấm
-**Liên kết chat**. Báo khi: bắt đầu in, in xong / in lỗi / tạm dừng (kèm **ảnh camera**), cảnh báo HMS,
-mất kết nối > 2 phút, chép file. Lệnh trong bot: `/status`, `/anh`. Token lưu ở `/opt/p2s-bridge/data/telegram.json`.
+Open your domain, log in with `ADMIN_PASSWORD` (or use the Android app with the same server URL and password).
 
-## Camera
+- **Status** tab: live view, camera, controls.
+- **Print new file**: upload a sliced `.gcode.3mf` (or a model to slice on the server) → copy to the printer → print, or add to the queue.
+- **USB**: files on the printer's USB drive (root and `/cache`), newest first → print or delete.
+- **History**: past prints, filament and cost.
+- **Log**: event log, print settings, Telegram, share links, harvest, ESP32 firmware.
 
-P2S phát H.264 1080p qua RTSPS `:322` (LIVE555, digest auth). ESP32 không chuyển được video liên tục,
-nên khi cần nó lấy **một khung hình chính** (~100 KB) gửi lên server, server dùng ffmpeg đổi sang JPEG.
-Mỗi ảnh mất 3–8 giây. (Cổng 6000 trên P2S không phải luồng JPEG như dòng P1.)
+**Telegram**: create a bot with @BotFather, paste the token in **Log → Telegram**, press Start in the bot,
+then **Liên kết chat** (Link chat). You get messages when a print starts, finishes, fails or pauses (with a photo), on HMS
+warnings, when the connection is lost for more than 2 minutes, and when a file copy completes.
 
-## Cập nhật firmware qua mạng (OTA)
+### 4. Automatic part removal (harvest)
 
-1. Sửa phiên bản trong `firmware/version.txt`, chạy `pio run`.
-2. Web app → **Nhật ký → Firmware ESP32** → tải lên `firmware/.pio/build/p2s_bridge/firmware.bin` → **Cập nhật ESP32**.
-3. Nếu bản mới không kết nối được server trong 5 phút, ESP32 tự quay về bản cũ (rollback).
+When enabled, the server inserts a sweep into each **queued** file, just before the final `M18`:
+fans on and wait for the PEI plate to cool (default 15 min) → raise the nozzle above the part → for each lane,
+move **behind** the part, lower the nozzle (default 2 mm), push straight to the front edge (Y = −5), raise again.
+After the job, the queue counts down (default 90 s, can be stopped) and starts the next file.
 
-## App Android (`android/`)
+Why it must be inside the job: the stock P2S end G-code turns the motors off (`M18`). Moving afterwards needs
+homing, and `G28` probes Z in the middle of the bed — straight into the part.
 
-Kotlin + Jetpack Compose (Material 3), dùng chung API với web app. Trạng thái trực tiếp qua WebSocket,
-camera, điều khiển (có xác nhận), in từ 3 nguồn (điện thoại / server / bộ nhớ máy in, có thumbnail),
-hàng đợi, lịch sử, slice trên server. Mở file `.3mf/.stl` chia sẻ từ app khác (Zalo, Drive…) để tải lên.
+Steps to enable (it is off by default):
+
+1. Prepare the printer: remove/open the front door **and** turn off door detection; place a catch bin in front; use a PEI plate.
+2. With an **empty bed**, press **Chạy thử trên không** (dry run, everything happens in the air) and watch the path; if correct press **Đường đi đúng**.
+3. Tick the checklist, then enable harvest.
+4. Add files to the **queue from the server** (files already on the printer's USB cannot be modified).
+   Each file must be sliced for the P2S with **bed leveling on** (the part position is read from `G29`),
+   be 2.5–60 mm tall and lie in front of Y = 200. Files that do not qualify wait for manual bed clearing.
+
+A failed print pauses the queue and no sweep happens. Watch the first real runs: brims and very tall,
+narrow parts are the usual trouble; raise `pushZ` if the nozzle drags on the brim.
+
+### 5. Android app
 
 ```powershell
 cd android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-./gradlew assembleRelease        # -> app/build/outputs/apk/release/app-release.apk (~1.6 MB)
+./gradlew assembleRelease
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-## Slice trên server (`server/slicer/`)
+Same API as the web app: live status over WebSocket, camera, controls, printing from phone / server / printer USB,
+queue, history, server-side slicing. Opening a `.3mf` / `.stl` shared from another app (Zalo, Drive…) uploads it. The web UI is in Vietnamese; button names are quoted as shown.
 
-Container `p2s-slicer` chạy Bambu Studio CLI (bản Linux chính hãng, profile P2S có sẵn) với API HTTP nhỏ
-(`slicer.py`), chỉ server P2S Bridge gọi được (không mở cổng ra ngoài), giới hạn 4 GB RAM / 2 CPU.
-Tải `.stl/.obj/.step` (hoặc `.3mf` chưa slice) lên → chọn chất lượng, loại nhựa, support → ra file
-`.gcode.3mf` để in/thêm hàng đợi. Bambu Studio không vẽ được thumbnail khi không có màn hình, nên server tự
-vẽ ảnh xem trước từ STL (`lib/stlthumb.js`).
+### Technical notes
 
-## Giao diện màn hình ESP32
+- **Start print**: the P2S accepts `project_file` only with `url: "ftp:///<file>"` (default).
+  `file:///sdcard/<file>` makes the printer raise HMS **0500_4002** ("Unsupported print file path or name").
+  While a print error is pending, every new `project_file` is refused with `ERROR STATE`; the server therefore
+  sends `clean_print_error` first whenever the printer reports an error.
+- Printer FTPS (vsftpd, port 990) **requires TLS session reuse** on the data channel → `ftps.c` uses mbedTLS directly.
+  Downloads (`RETR`) are refused; only list / upload / delete work.
+- The ESP32-C3 has no PSRAM: during uploads the MQTT client is torn down and recreated afterwards.
+  Uploads use credit-based flow control (24 KB window); ~115–135 KB/s (20 MB ≈ 3 min), bounded by latency to the server.
+- Camera: the P2S streams H.264 1080p over RTSPS `:322`. The ESP32 grabs one key frame (~100 KB) and the server
+  converts it to JPEG with ffmpeg (3–8 s per photo). Port 6000 is **not** a P1-style JPEG stream on the P2S.
+- Server-side slicing runs the official Bambu Studio Linux CLI in the `p2s-slicer` container (4 GB RAM / 2 CPU,
+  not exposed). Thumbnails for models are rendered by the server (`lib/stlthumb.js`).
+- Screen debugging: `http://<esp32-ip>/api/mirror?on=1[&screen=N]` streams every draw over USB serial.
+- Opening the ESP32's serial port with DTR/RTS asserted resets the chip; disable them when monitoring.
 
-Font Inter (OFL) + bộ icon dựng từ `server/public/icons.svg` (cùng bộ với web và app), sinh bằng
-`tools/gen_fonts.py`. Các màn: đang in (vòng tiến độ, thumbnail, giờ xong), rảnh (đồng hồ), hoàn tất/lỗi,
-đang chép file, mất WiFi/máy in, cài đặt (QR vào WiFi), thông tin (QR mở web). Nút BOOT: nhấn = thông tin,
-giữ 5 giây = cài đặt.
-Gỡ lỗi giao diện: `http://<ip-esp32>/api/mirror?on=1[&screen=N]` gửi mọi lần vẽ ra cổng USB; script
-dựng lại thành ảnh PNG đúng như màn hình.
+---
 
-## Tự gạt sản phẩm khi in xong (harvest) — dùng cho hàng đợi in
+## Tiếng Việt
 
-Khi bật, server chèn vào cuối G-code của mỗi file trong hàng đợi (ngay trước `M18`) một đoạn:
-bật quạt và chờ bàn PEI nguội → nâng đầu phun cao hơn vật 10mm → với từng làn: đi tới **phía sau**
-vật, hạ đầu phun xuống (mặc định 2mm), gạt thẳng ra mép trước (Y=-5) rồi nâng lên. In xong, máy
-chụp ảnh gửi Telegram, đếm ngược (mặc định 90 giây, có nút "Dừng hàng đợi") rồi tự in file kế tiếp.
+ESP32-C3 có màn hình ST7789 320×240 đặt cùng mạng LAN với máy in Bambu Lab P2S (chế độ LAN / Developer).
+Thiết bị đọc máy in qua MQTT và FTPS, đồng thời giữ kết nối WebSocket tới server riêng của bạn trên internet,
+nhờ đó bạn theo dõi và điều khiển máy in từ bất cứ đâu — web app (PWA), app Android hoặc Telegram — không cần Bambu Cloud.
 
-Vì sao phải chèn vào file: G-code kết thúc của P2S tắt động cơ (`M18`); sau đó muốn di chuyển phải
-về gốc, mà `G28` dò trục Z ở giữa bàn — đâm thẳng vào vật in.
+### Tính năng
 
-Điều kiện an toàn (server tự kiểm tra, file không đạt sẽ chờ dọn bàn bằng tay):
-- File slice cho P2S, có bed leveling (để biết vị trí vật), vật cao ≤ 60mm, nằm trước Y=200.
-- Phải tick đủ checklist (tháo/mở cửa trước, tắt phát hiện cửa mở, có thùng hứng phía trước)
-  và **chạy thử trên không** khi bàn trống, quan sát đường đi đúng, rồi mới bật được.
-- Tính năng tắt mặc định. In lỗi (FAILED) thì hàng đợi tự dừng, không gạt.
+- **Trạng thái trực tiếp**: tiến độ, thời gian còn lại, số lớp, nhiệt độ, quạt, khay và độ ẩm AMS, lỗi HMS kèm mô tả.
+- **Điều khiển**: tạm dừng / tiếp tục / dừng (có xác nhận), đèn buồng in, mức tốc độ, gửi G-code,
+  làm nóng / làm nguội / về gốc, nạp / rút nhựa AMS, sấy nhựa AMS.
+- **In từ 3 nguồn**: file trên điện thoại, file trên server, hoặc file có sẵn trong USB máy in (có ảnh xem trước).
+  Chọn plate, map khay AMS, cân bàn, timelapse, hiệu chuẩn.
+- **Slice trên server**: tải lên `.stl / .obj / .step` (hoặc `.3mf` chưa slice), chọn chất lượng, loại nhựa, support;
+  Bambu Studio CLI xuất ra file `.gcode.3mf` sẵn sàng in.
+- **Hàng đợi in**, có thể **tự gạt vật khỏi bàn (harvest)** giữa các lần in.
+- **Lịch sử** in kèm lượng nhựa và chi phí.
+- **Chụp ảnh camera** (khung hình chính từ luồng RTSPS của máy in).
+- **Thông báo Telegram** kèm ảnh; lệnh trong bot `/status`, `/anh`.
+- **Link chia sẻ chỉ xem** trạng thái và camera.
+- **Màn hình ESP32**: đang in (vòng tiến độ, thumbnail, giờ xong), đồng hồ khi rảnh, hoàn tất / lỗi, đang chép file,
+  mất kết nối, màn cài đặt và thông tin có mã QR.
+- **Cập nhật firmware qua mạng (OTA)** từ web app, tự quay về bản cũ nếu lỗi.
 
-## Ghi chú kỹ thuật
+### Thư mục
 
+| Đường dẫn | Nội dung |
+|---|---|
+| `firmware/` | Firmware ESP-IDF 5.5 (PlatformIO). Chép `main/secrets.example.h` thành `main/secrets.h` (không commit). Phiên bản ở `version.txt`. |
+| `server/` | Server Node.js + web app (`public/`), Dockerfile, `docker-compose.yml`, `.env.example` |
+| `server/slicer/` | Container Bambu Studio CLI để slice (chỉ dùng nội bộ) |
+| `android/` | App Android (Kotlin, Jetpack Compose, Material 3) |
+| `tools/gen_fonts.py` | Sinh font màn hình (Inter, có dấu tiếng Việt) và icon |
+
+### Yêu cầu
+
+- Máy in Bambu Lab P2S bật **LAN mode + Developer mode**; ghi lại IP, số serial và access code.
+- Board ESP32-C3 có màn ST7789 320×240 (chân ở dưới), flash 4 MB.
+- Server Linux có Docker, tên miền có HTTPS (reverse proxy phải chuyển WebSocket ở `/ws/`).
+- Để build: PlatformIO (firmware), Android Studio / JDK 17 (app).
+
+### 1. Server
+
+```bash
+cd server
+cp .env.example .env        # đặt ADMIN_PASSWORD (mật khẩu web) và DEVICE_TOKEN (dùng chung với ESP32)
+docker compose up -d --build   # chạy ở 127.0.0.1:8460
+```
+
+Đặt reverse proxy có HTTPS trước `127.0.0.1:8460` (kể cả nâng cấp WebSocket ở `/ws/`).
+Dữ liệu (file tải lên, lịch sử, cài đặt, cấu hình Telegram) nằm trong `server/data/`.
+
+Cập nhật server từ máy của bạn:
+
+```bash
+cd server && tar czf - --exclude=node_modules --exclude=data --exclude=.env . | \
+  ssh -p <SSH_PORT> <server> "cd /opt/p2s-bridge && tar xzf - && docker compose up -d --build"
+```
+
+### 2. Firmware
+
+Phần cứng (ST7789, nằm ngang): SCLK=GPIO2, MOSI=GPIO10, CS=GPIO7, DC=GPIO4, RST=GPIO5, SPI 40 MHz, đảo màu.
+Nút BOOT = GPIO9.
+
+```powershell
+cd firmware
+copy main\secrets.example.h main\secrets.h   # giá trị mặc định (tuỳ chọn): WiFi, IP/serial/access code máy in, URL server, token
+pio run                 # build
+pio run -t upload       # nạp qua USB (chỉ lần đầu)
+```
+
+**Cài đặt lần đầu trên thiết bị**: **giữ nút BOOT 5 giây** → ESP32 phát WiFi `P2S-Bridge-XXXX`
+(mật khẩu `12345678`) → mở `http://192.168.4.1`, nhập WiFi, IP máy in, serial, access code,
+URL server `wss://ten-mien/ws/device` và `DEVICE_TOKEN`.
+Khi đã vào mạng, trang này mở ở `http://<ip-esp32>/`. Nhấn nhanh BOOT để xem màn thông tin.
+
+**Cập nhật OTA**: tăng số trong `firmware/version.txt`, chạy `pio run`, rồi trên web app vào
+**Nhật ký → Firmware ESP32**, tải lên `firmware/.pio/build/p2s_bridge/firmware.bin` và bấm **Cập nhật ESP32**.
+Nếu bản mới không kết nối được server trong 5 phút, ESP32 tự quay về bản cũ.
+
+### 3. Sử dụng
+
+Mở tên miền của bạn, đăng nhập bằng `ADMIN_PASSWORD` (hoặc dùng app Android với cùng URL server và mật khẩu).
+
+- **Trạng thái**: xem trực tiếp, camera, điều khiển.
+- **In file mới**: tải lên file `.gcode.3mf` đã slice (hoặc mô hình để slice trên server) → chép vào máy in → in, hoặc thêm vào hàng đợi.
+- **USB**: file trong USB máy in (thư mục gốc và `/cache`), mới nhất trước → in hoặc xoá.
+- **Lịch sử**: các lần in, lượng nhựa và chi phí.
+- **Nhật ký**: nhật ký sự kiện, cài đặt lệnh in, Telegram, link chia sẻ, gỡ vật, firmware ESP32.
+
+**Telegram**: tạo bot bằng @BotFather, dán token vào **Nhật ký → Telegram**, bấm Start trong bot,
+rồi bấm **Liên kết chat**. Bạn nhận tin khi bắt đầu in, in xong, in lỗi hoặc tạm dừng (kèm ảnh), khi có cảnh báo HMS,
+khi mất kết nối quá 2 phút, và khi chép file xong.
+
+### 4. Tự gạt vật khỏi bàn (harvest)
+
+Khi bật, server chèn đoạn gạt vào mỗi file **trong hàng đợi**, ngay trước lệnh `M18` cuối cùng:
+bật quạt và chờ bàn PEI nguội (mặc định 15 phút) → nâng đầu in cao hơn vật → với từng làn, đi tới **phía sau** vật,
+hạ đầu in xuống (mặc định 2 mm), gạt thẳng ra mép trước (Y = −5), rồi nâng lên.
+In xong, hàng đợi đếm ngược (mặc định 90 giây, có thể dừng) rồi in file kế tiếp.
+
+Vì sao phải chèn vào file in: G-code kết thúc của P2S tắt động cơ (`M18`). Muốn di chuyển sau đó phải về gốc,
+mà `G28` dò trục Z ở giữa bàn — đâm thẳng vào vật in.
+
+Các bước để bật (mặc định tắt):
+
+1. Chuẩn bị máy in: tháo/mở cửa trước **và** tắt phát hiện cửa; đặt khay hứng phía trước; dùng bàn PEI.
+2. Khi **bàn trống**, bấm **Chạy thử trên không** (mọi chuyển động ở trên không) và quan sát đường đi; đúng thì bấm **Đường đi đúng**.
+3. Tick checklist, rồi bật chức năng gỡ vật.
+4. Thêm file vào **hàng đợi từ server** (file có sẵn trong USB máy in không sửa được).
+   File phải slice cho P2S và **bật bed leveling** (vị trí vật lấy từ dòng `G29`),
+   cao 2.5–60 mm và nằm trước Y = 200. File không đạt sẽ chờ bạn dọn bàn bằng tay.
+
+In lỗi thì hàng đợi tự dừng và không gạt. Hãy đứng xem vài lần chạy thật đầu tiên: brim và vật cao, nhỏ chân
+là những trường hợp hay gặp vấn đề; tăng `pushZ` nếu vòi in quẹt vào brim.
+
+### 5. App Android
+
+```powershell
+cd android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+./gradlew assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+Dùng chung API với web app: trạng thái trực tiếp qua WebSocket, camera, điều khiển, in từ điện thoại / server / USB máy in,
+hàng đợi, lịch sử, slice trên server. Mở file `.3mf` / `.stl` được chia sẻ từ app khác (Zalo, Drive…) để tải lên.
+
+### Ghi chú kỹ thuật
+
+- **Lệnh in**: P2S chỉ nhận `project_file` với `url: "ftp:///<file>"` (mặc định).
+  `file:///sdcard/<file>` làm máy in báo lỗi HMS **0500_4002** ("Unsupported print file path or name").
+  Khi còn lỗi in treo, mọi lệnh `project_file` mới đều bị từ chối với `ERROR STATE`; vì vậy server tự gửi
+  `clean_print_error` trước khi in nếu máy in đang báo lỗi.
 - FTPS của máy in (vsftpd, cổng 990) **bắt buộc TLS session reuse** cho kênh dữ liệu → `ftps.c` dùng mbedTLS trực tiếp.
-- Máy in không cho tải file về (RETR bị từ chối), chỉ cho ghi/liệt kê/xoá.
-- Khi chép file, ESP32 tạm huỷ client MQTT để có đủ RAM (C3 không có PSRAM), chép xong tự kết nối lại.
-  Truyền file dùng flow-control theo "credit" (cửa sổ 24 KB) vì callback WebSocket chạy trong lúc giữ lock của client.
-  Tốc độ đo được ~115–135 KB/s (20 MB ≈ 3 phút), giới hạn bởi độ trễ tới VPS chứ không phải máy in.
-- Lệnh in (`project_file`) do server tạo; nếu máy in không nhận đường dẫn `file:///sdcard/...`,
-  đổi sang `ftp:///...` trong tab **Nhật ký → Cài đặt lệnh in** (không cần nạp lại firmware).
+  Máy in không cho tải file về (`RETR` bị từ chối), chỉ cho liệt kê / ghi / xoá.
+- ESP32-C3 không có PSRAM: khi chép file, client MQTT bị huỷ rồi tạo lại sau đó.
+  Truyền file dùng flow-control theo "credit" (cửa sổ 24 KB); tốc độ ~115–135 KB/s (20 MB ≈ 3 phút), giới hạn bởi độ trễ tới server.
+- Camera: P2S phát H.264 1080p qua RTSPS `:322`. ESP32 lấy một khung hình chính (~100 KB), server đổi sang JPEG bằng
+  ffmpeg (3–8 giây mỗi ảnh). Cổng 6000 trên P2S **không** phải luồng JPEG như dòng P1.
+- Slice trên server dùng Bambu Studio CLI bản Linux chính hãng trong container `p2s-slicer` (4 GB RAM / 2 CPU,
+  không mở ra ngoài). Ảnh xem trước của mô hình do server tự vẽ (`lib/stlthumb.js`).
+- Gỡ lỗi màn hình: `http://<ip-esp32>/api/mirror?on=1[&screen=N]` gửi mọi lần vẽ ra cổng USB serial.
+- Mở cổng serial của ESP32 với DTR/RTS bật sẽ reset chip; hãy tắt chúng khi theo dõi log.
