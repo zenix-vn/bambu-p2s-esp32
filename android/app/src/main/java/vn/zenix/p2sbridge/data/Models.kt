@@ -3,8 +3,17 @@ package vn.zenix.p2sbridge.data
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Tray(val present: Boolean, val type: String, val color: String, val remain: Int, val idx: Int, val label: String)
-data class Ams(val humidity: Int, val humidityPct: Int, val temp: Double, val trays: List<Tray>)
+data class Tray(
+    val present: Boolean, val type: String, val color: String, val remain: Int, val idx: Int, val label: String,
+    val infoIdx: String = "", val tmin: Int = 0, val tmax: Int = 0,   // Bambu filament id, nozzle temperature range
+)
+data class Ams(
+    val humidity: Int, val humidityPct: Int, val temp: Double, val trays: List<Tray>,
+    val dryMin: Int = 0, val dryTemp: Int = 0, val dryHours: Int = 0, val dryFil: String = "",   // AMS 2 Pro drying (minutes left)
+)
+
+/** A filament preset an AMS tray can be set to (from the Bambu profiles on the server). */
+data class Material(val name: String, val id: String, val type: String, val vendor: String, val tmin: Int, val tmax: Int)
 data class Problem(val module: String, val vi: String, val en: String, val code: String)
 
 /** Harvest (automatic part removal) progress from the server. `left` is seconds at [receivedAt]. */
@@ -97,8 +106,10 @@ object Parse {
             Ams(
                 a.optInt("h"), a.optInt("hr"), a.optDouble("tp", 0.0),
                 a.optJSONArray("tr").list { it }.mapIndexed { ti, t ->
-                    Tray(t.optInt("p") == 1, t.str("t"), t.str("c"), t.optInt("r", -1), ai * 4 + ti, "A${ai + 1}-${ti + 1}")
+                    Tray(t.optInt("p") == 1, t.str("t"), t.str("c"), t.optInt("r", -1), ai * 4 + ti, "A${ai + 1}-${ti + 1}",
+                        t.str("ix"), t.optInt("n0"), t.optInt("n1"))
                 },
+                a.optInt("dt"), a.optInt("dT"), a.optInt("dh"), a.str("df"),
             )
         }
         val fans = o.optJSONArray("fan")?.let { arr -> (0 until arr.length()).map { arr.optInt(it) } } ?: emptyList()

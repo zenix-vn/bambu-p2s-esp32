@@ -27,6 +27,7 @@ TIMEOUT = 15 * 60
 NOZZLES = ("0.2", "0.4", "0.6", "0.8")
 BED_TYPES = ("Textured PEI Plate", "Cool Plate", "Engineering Plate", "High Temp Plate", "Supertack Plate")
 lock = threading.Lock()  # one slice at a time
+MATERIALS = {}  # cache for /materials
 
 
 def presets(kind, nozzle):
@@ -124,6 +125,23 @@ class Handler(BaseHTTPRequestHandler):
             if nz not in NOZZLES:
                 return self.reply(400, {"error": "nozzle"})
             return self.reply(200, {"nozzle": nz, "processes": presets("process", nz), "filaments": presets("filament", nz)})
+        if u.path == "/materials":
+            # filament presets usable on the P2S (0.4 nozzle) with the ids / temperatures an AMS tray needs
+            if "materials" not in MATERIALS:
+                out = []
+                for name in presets("filament", "0.4"):
+                    try:
+                        d = flat_preset("filament", name)
+                    except (OSError, ValueError, KeyError):
+                        continue
+                    first = lambda k: (d.get(k) or [""])[0] if isinstance(d.get(k), list) else (d.get(k) or "")
+                    if not d.get("filament_id"):
+                        continue
+                    out.append({"name": name.replace(" @BBL P2S", "").replace(" 0.4 nozzle", ""), "id": d["filament_id"], "type": first("filament_type"),
+                                "vendor": first("filament_vendor"), "tmin": int(first("nozzle_temperature_range_low") or 0),
+                                "tmax": int(first("nozzle_temperature_range_high") or 0)})
+                MATERIALS["materials"] = sorted(out, key=lambda m: (m["vendor"] != "Bambu Lab", m["type"], m["name"]))
+            return self.reply(200, {"materials": MATERIALS["materials"]})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):

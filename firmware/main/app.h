@@ -49,6 +49,8 @@ typedef struct {
     char color[10];  // RRGGBBAA
     int8_t remain;   // -1 unknown
     bool present;
+    char idx[8];     // tray_info_idx (Bambu filament id, e.g. GFA00)
+    int16_t tmin, tmax;  // nozzle temperature range
 } tray_t;
 
 typedef struct {
@@ -78,6 +80,10 @@ typedef struct {
     int ams_humidity[4];
     int ams_hum_raw[4];   // relative humidity in %
     float ams_temp[4];
+    int ams_dry_min[4];        // AMS 2 Pro / HT drying: minutes left (0 = not drying)
+    int ams_dry_temp[4];       // dry_setting.dry_temperature
+    int ams_dry_hours[4];      // dry_setting.dry_duration
+    char ams_dry_fil[4][10];   // dry_setting.dry_filament
     int tray_now;
     tray_t tray[MAX_TRAYS];
     tray_t vt_tray;

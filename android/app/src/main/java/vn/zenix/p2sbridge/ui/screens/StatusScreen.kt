@@ -88,16 +88,7 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
             }
         }
 
-        if (p.ams.isNotEmpty()) item {
-            val a = p.ams.first()
-            SectionCard(title = "AMS", trailing = {
-                Text("Độ ẩm ${if (a.humidityPct > 0) "${a.humidityPct}%" else "mức ${a.humidity}"} · ${a.temp}°C", style = MaterialTheme.typography.bodySmall)
-            }) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    p.trays.take(4).forEach { TrayChip(it, p.trayNow == it.idx, Modifier.weight(1f)) }
-                }
-            }
-        }
+        if (p.ams.isNotEmpty()) item { Column { AmsCard(vm, p) } }
 
         item { ControlsCard(vm, p) }
         item { AdvancedCard(vm, p) { pending = it } }

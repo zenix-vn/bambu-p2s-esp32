@@ -175,6 +175,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun files(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { Parse.serverFile(a!!.getJSONObject(it)) }
 
     // ------------------------------------------------------------ printer control
+    private var materialsCache: List<Material>? = null
+    /** filament presets for AMS trays (Bambu profiles for the P2S, from the server) */
+    suspend fun materials(): List<Material> = materialsCache ?: api.get("/api/ams/materials").optJSONArray("materials").let { a ->
+        (0 until (a?.length() ?: 0)).map { i -> a!!.getJSONObject(i) }.map {
+            Material(it.optString("name"), it.optString("id"), it.optString("type"), it.optString("vendor"), it.optInt("tmin"), it.optInt("tmax"))
+        }
+    }.also { materialsCache = it }
+
     fun command(action: String, done: String? = null, extra: JSONObject.() -> Unit = {}) = launchSafe {
         api.cmd(action, extra)
         done?.let { toast(it) }

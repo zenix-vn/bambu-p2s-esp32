@@ -598,6 +598,17 @@ Object.assign(COMMANDS, {
   },
   dry_start: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: Math.min(65, Math.max(40, +a.temp || 55)),
     cooling_temp: 45, duration: Math.min(24, Math.max(1, +a.hours || 6)), humidity: 0, mode: 1, rotate_tray: false } }),
+  // set the filament of an AMS tray (type, colour, Bambu filament id, nozzle temperature range)
+  ams_set: (a) => {
+    const t = Math.max(0, Math.min(15, +a.tray || 0));
+    const color = String(a.color || '').replace(/^#/, '').toUpperCase();
+    if (!/^[0-9A-F]{6}([0-9A-F]{2})?$/.test(color)) throw new Error('Màu không hợp lệ');
+    const type = String(a.type || '').slice(0, 16), idx = String(a.idx || '').slice(0, 12);
+    if (!type || !/^[A-Za-z0-9_-]+$/.test(idx)) throw new Error('Thiếu loại nhựa');
+    return { print: { sequence_id: seq(), command: 'ams_filament_setting', ams_id: Math.floor(t / 4), tray_id: t % 4, slot_id: t % 4,
+      tray_info_idx: idx, tray_color: color.length === 6 ? color + 'FF' : color, tray_type: type, setting_id: '',
+      nozzle_temp_min: Math.round(+a.tmin || 190), nozzle_temp_max: Math.round(+a.tmax || 240) } };
+  },
   dry_stop: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: 0, cooling_temp: 0, duration: 0, humidity: 0, mode: 0, rotate_tray: false } }),
 });
 
@@ -1351,6 +1362,15 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
     updateJob(job, { status: 'running', phase: 'Đang slice trên server…' });
     runSlice(job, meta, b).catch((e) => { updateJob(job, { status: 'error', err: e.message, phase: '' }); log(`Slice "${meta.name}" lỗi: ${e.message}`, 'error'); });
     return send(res, 200, publicJob(job));
+  }
+  if (p === '/api/ams/materials' && m === 'GET') {
+    if (!SLICER_URL) throw new Error('Chưa cấu hình dịch vụ slice');
+    if (!slicerProfiles.materials) {
+      const r = await fetch(`${SLICER_URL}/materials`, { signal: AbortSignal.timeout(30000) });
+      if (!r.ok) throw new Error('Không lấy được danh sách vật liệu');
+      slicerProfiles.materials = await r.json();
+    }
+    return send(res, 200, slicerProfiles.materials);
   }
   if (p === '/api/hms' && m === 'GET') return send(res, 200, hms.describeStatus(state.status));
   if (p === '/api/telegram' && m === 'GET') return send(res, 200, tg.publicCfg());

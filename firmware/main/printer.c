@@ -44,6 +44,13 @@ static const char *v_str_tmp(char *buf, size_t n, const char *v, int len)
     return buf;
 }
 
+// path keys are not NUL terminated (pointer + length into the JSON text)
+static bool key_is(const jw_path_t *p, int i, const char *k)
+{
+    size_t l = strlen(k);
+    return i >= 0 && i < p->depth && p->key[i] && p->klen[i] == (short)l && !memcmp(p->key[i], k, l);
+}
+
 static void on_value(const jw_path_t *p, const char *v, int len, char type, void *vctx)
 {
     parse_ctx_t *ctx = vctx;
@@ -108,6 +115,17 @@ static void on_value(const jw_path_t *p, const char *v, int len, char type, void
         if (a >= 0 && a < 4) s->ams_hum_raw[a] = atoi(v);
         return;
     }
+    if (M("print.ams.ams.#.dry_time") || M("print.ams.ams.#.dry_setting.dry_temperature") ||
+        M("print.ams.ams.#.dry_setting.dry_duration") || M("print.ams.ams.#.dry_setting.dry_filament")) {
+        int a = jw_index(p, 0);
+        if (a < 0 || a >= 4) return;
+        int last = p->depth - 1;
+        if (key_is(p, last, "dry_time")) s->ams_dry_min[a] = atoi(v);
+        else if (key_is(p, last, "dry_temperature")) s->ams_dry_temp[a] = atoi(v);
+        else if (key_is(p, last, "dry_duration")) s->ams_dry_hours[a] = atoi(v);
+        else if (key_is(p, last, "dry_filament")) STR(s->ams_dry_fil[a]);
+        return;
+    }
     if (M("print.ams.ams.#.humidity") || M("print.ams.ams.#.temp")) {
         int a = jw_index(p, 0);
         if (a >= 0 && a < 4) {
@@ -125,14 +143,17 @@ static void on_value(const jw_path_t *p, const char *v, int len, char type, void
         }
         return;
     }
-    if (p->depth == 7 && (M("print.ams.ams.#.tray.#.tray_type") || M("print.ams.ams.#.tray.#.tray_color") || M("print.ams.ams.#.tray.#.remain"))) {
+    if (p->depth == 7 && (M("print.ams.ams.#.tray.#.tray_type") || M("print.ams.ams.#.tray.#.tray_color") || M("print.ams.ams.#.tray.#.remain") ||
+                          M("print.ams.ams.#.tray.#.tray_info_idx") || M("print.ams.ams.#.tray.#.nozzle_temp_min") || M("print.ams.ams.#.tray.#.nozzle_temp_max"))) {
         int a = jw_index(p, 0), t = jw_index(p, 1);
         if (a < 0 || a >= 4 || t < 0 || t >= 4) return;
         tray_t *tr = &s->tray[a * 4 + t];
-        const char *k = p->key[6];
-        if (k[0] == 'r') tr->remain = atoi(v);
-        else if (k[5] == 't') { STR(tr->type); tr->present = tr->type[0] != 0; }
-        else STR(tr->color);
+        if (key_is(p, 6, "remain")) tr->remain = atoi(v);
+        else if (key_is(p, 6, "tray_type")) { STR(tr->type); tr->present = tr->type[0] != 0; }
+        else if (key_is(p, 6, "tray_color")) STR(tr->color);
+        else if (key_is(p, 6, "tray_info_idx")) STR(tr->idx);
+        else if (key_is(p, 6, "nozzle_temp_min")) tr->tmin = atoi(v);
+        else if (key_is(p, 6, "nozzle_temp_max")) tr->tmax = atoi(v);
         return;
     }
     if (M("print.vt_tray.tray_type")) { STR(s->vt_tray.type); s->vt_tray.present = s->vt_tray.type[0] != 0; return; }
@@ -317,7 +338,9 @@ static void add_tray(char *b, size_t n, size_t *pos, const tray_t *t)
     json_str(b, n, pos, t->type);
     *pos += snprintf(b + *pos, n - *pos, ",\"c\":");
     json_str(b, n, pos, t->color);
-    *pos += snprintf(b + *pos, n - *pos, ",\"r\":%d}", t->remain);
+    *pos += snprintf(b + *pos, n - *pos, ",\"r\":%d,\"ix\":", t->remain);
+    json_str(b, n, pos, t->idx);
+    *pos += snprintf(b + *pos, n - *pos, ",\"n0\":%d,\"n1\":%d}", t->tmin, t->tmax);
 }
 
 int printer_status_json(char *b, size_t n)
@@ -343,7 +366,10 @@ int printer_status_json(char *b, size_t n)
     json_str(b, n, &pos, s->gcode_file);
     pos += snprintf(b + pos, n - pos, ",\"ams\":[");
     for (int a = 0; a < s->ams_count && a < 4; a++) {
-        pos += snprintf(b + pos, n - pos, "%s{\"h\":%d,\"hr\":%d,\"tp\":%.1f,\"tr\":[", a ? "," : "", s->ams_humidity[a], s->ams_hum_raw[a], s->ams_temp[a]);
+        pos += snprintf(b + pos, n - pos, "%s{\"h\":%d,\"hr\":%d,\"tp\":%.1f,\"dt\":%d,\"dT\":%d,\"dh\":%d,\"df\":", a ? "," : "",
+                        s->ams_humidity[a], s->ams_hum_raw[a], s->ams_temp[a], s->ams_dry_min[a], s->ams_dry_temp[a], s->ams_dry_hours[a]);
+        json_str(b, n, &pos, s->ams_dry_fil[a]);
+        pos += snprintf(b + pos, n - pos, ",\"tr\":[");
         for (int t = 0; t < 4; t++) {
             if (t) pos += snprintf(b + pos, n - pos, ",");
             add_tray(b, n, &pos, &s->tray[a * 4 + t]);
