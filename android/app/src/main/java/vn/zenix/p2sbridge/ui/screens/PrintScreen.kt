@@ -450,11 +450,12 @@ fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?
     var timelapse by remember { mutableStateOf(false) }
     var flow by remember { mutableStateOf(false) }
     var vib by remember { mutableStateOf(false) }
+    var hv by remember { mutableStateOf(false) }
 
     fun options(): PrintOptions {
         val full = if (fil.isNotEmpty()) MutableList(fil.maxOf { it.id }) { -1 }.also { m -> fil.forEachIndexed { i, f -> m[f.id - 1] = mapping.getOrElse(i) { -1 } } }
                    else listOfNotNull(trays.firstOrNull()?.idx)
-        return PrintOptions(useAms, full, level, timelapse, flow, vib)
+        return PrintOptions(useAms, full, level, timelapse, flow, vib, hv && ui.harvestReady)
     }
     fun plateNo() = if (plates.isEmpty()) plateText.toIntOrNull() ?: 1 else plate
 
@@ -509,6 +510,15 @@ fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?
             OptionRow(Icons.Rounded.Movie, "Timelapse", timelapse) { timelapse = it }
             OptionRow(Icons.Rounded.WaterDrop, "Hiệu chỉnh lưu lượng (flow)", flow) { flow = it }
             OptionRow(Icons.Rounded.Vibration, "Hiệu chỉnh rung (vibration)", vib) { vib = it }
+            OptionRow(P2SIcons.Sweep, "Tự gạt vật khi in xong", hv && ui.harvestReady, ui.harvestReady) { hv = it }
+            Text(
+                when {
+                    !ui.harvestReady -> "Chưa dùng được: xác nhận checklist và chạy thử trên web (Nhật ký → Gạt vật)."
+                    file == null -> "Chờ bàn nguội rồi đẩy vật sang khe trái. File trong USB sẽ được tải về, chèn quy trình gạt và chép lại thành bản sao _harvest."
+                    else -> "Chờ bàn nguội rồi đẩy vật sang khe trái (phía camera)."
+                },
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 34.dp, bottom = 4.dp),
+            )
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (file != null) OutlinedButton({ vm.sendFile(file, false, plateNo(), options()); onClose() }, Modifier.weight(1f).heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {

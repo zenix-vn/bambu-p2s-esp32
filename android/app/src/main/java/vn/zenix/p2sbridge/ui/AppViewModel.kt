@@ -27,11 +27,12 @@ data class PrintOptions(
     val timelapse: Boolean = false,
     val flowCali: Boolean = false,
     val vibrationCali: Boolean = false,
+    val harvest: Boolean = false,       // remove the part when the print is done (sweep to the left gap)
 ) {
     fun json(): JSONObject = JSONObject()
         .put("useAms", useAms).put("amsMapping", JSONArray(mapping))
         .put("bedLeveling", bedLeveling).put("timelapse", timelapse)
-        .put("flowCali", flowCali).put("vibrationCali", vibrationCali)
+        .put("flowCali", flowCali).put("vibrationCali", vibrationCali).put("harvest", harvest)
 }
 
 data class UiState(
@@ -52,6 +53,8 @@ data class UiState(
     val history: History? = null,
     val pmeta: Map<String, PrinterMeta> = emptyMap(),
     val bedLevelingDefault: Boolean = true,
+    /** part removal can be chosen when printing (checklist confirmed + dry run done, on the web app) */
+    val harvestReady: Boolean = false,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -137,10 +140,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     snapshot = Parse.snapshot(m.optJSONObject("snapshot")),
                     logs = (0 until (m.optJSONArray("log")?.length() ?: 0)).map { Parse.log(m.getJSONArray("log").getJSONObject(it)) },
                     bedLevelingDefault = m.optJSONObject("settings")?.optBoolean("defaultBedLeveling", true) ?: true,
+                    harvestReady = harvestReady(m.optJSONObject("settings")),
                     pmeta = m.optJSONObject("pmeta")?.let { o -> o.keys().asSequence().mapNotNull { k -> Parse.pmeta(o.optJSONObject(k))?.let { k to it } }.toMap() } ?: emptyMap(),
                 )
             }
             "status" -> _ui.update { it.copy(status = Parse.status(m.optJSONObject("status"))) }
+            "settings" -> _ui.update { it.copy(harvestReady = harvestReady(m.optJSONObject("settings"))) }
             "device" -> _ui.update { it.copy(device = Parse.device(m.optJSONObject("device"))) }
             "job" -> {
                 val j = Parse.job(m.getJSONObject("job"))
@@ -261,9 +266,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deletePrinterFile(path: String) = launchSafe { api.post("/api/printer/rm", JSONObject().put("path", path)); toast("Đã xoá") }
 
+    private fun harvestReady(settings: JSONObject?): Boolean =
+        settings?.optJSONObject("harvest")?.let { it.optBoolean("ack") && it.optBoolean("dryRunOk") } ?: false
+
     fun printFromSd(path: String, plate: Int, o: PrintOptions) = launchSafe {
         api.post("/api/printer/print", JSONObject().put("path", path).put("plate", plate).put("options", o.json()))
-        toast("Đã gửi lệnh in")
+        toast(if (o.harvest) "Đang tải file từ USB để chèn quy trình gạt, sẽ tự in khi xong…" else "Đã gửi lệnh in")
     }
 
     fun loadHistory() = launchSafe { _ui.update { it.copy(history = Parse.history(api.get("/api/history"))) } }

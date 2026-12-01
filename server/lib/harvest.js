@@ -5,25 +5,46 @@
 // Z in the middle of the bed - straight into the finished part. So the sweep has to run inside
 // the job, right before that final M18, while the position is still exact.
 //
+// How it removes the part (v2): the PEI sheet is held only by magnets and two pins at its BACK
+// edge, nothing stops it at the front - pushing a part that still sticks towards the front drags
+// the whole sheet out of the printer (seen on the first real test). So the nozzle never pushes
+// towards the front. It first loosens the part with short nudges from the right, the left and from
+// the front (pushing backwards, against the pins), then pushes it to the LEFT over the bed edge,
+// where it drops into the gap between the plate and the chamber wall on the camera side.
+//
 // Coordinates (from Bambu Studio's P2S profile): bed 0..256 x 0..256, Y=0 is the FRONT edge,
-// the toolhead may go to Y<0 (Bambu's own start G-code uses Y-16). Z = nozzle height above bed.
+// X=0 the LEFT edge; the toolhead may leave the bed area with soft limits off (M211). Z = nozzle
+// height above the bed.
 'use strict';
 const fs = require('fs');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
 const DEFAULTS = {
-  enabled: false,
-  pushZ: 2.0,          // nozzle height above the plate while sweeping (mm)
-  spacing: 20,         // distance between sweep lanes (mm)
-  pushSpeed: 1800,     // sweep feed rate (mm/min)
-  coolMin: 15,         // wait for the PEI plate to cool before sweeping (minutes)
-  maxHeight: 60,       // never auto-harvest taller parts (mm)
-  maxBackY: 200,       // parts must end before this Y so the toolhead can drop behind them
+  v: 2,                // settings layout (v2 = push to the left gap, chosen per print)
+  coolMin: 20,         // wait for the PEI plate to cool before touching the part (minutes)
+  pushZ: 1.5,          // nozzle height above the plate while nudging / pushing (mm)
+  nudge: 3,            // how far each loosening nudge moves the part (mm)
+  nudges: 3,           // rounds of nudges (right, left, front) before the final push
+  nudgeSpeed: 600,     // nudge feed rate (mm/min)
+  pushSpeed: 1200,     // final push to the left (mm/min)
+  spacing: 12,         // distance between push lanes along Y (mm)
+  leftX: -6,           // X the nozzle pushes to: past the left plate edge, over the gap
+  clearYMin: 10,       // the toolhead can reach leftX between these Y values (calibrate with the dry run)
+  clearYMax: 220,
+  maxHeight: 30,       // never harvest taller parts (they must drop through the left gap)
   autoContinueSec: 90, // countdown before the next queued file starts
-  dryRunOk: false,     // set after a supervised dry run
-  ack: false,          // user confirmed: door removed / door detection off / catch bin in front
+  dryRunOk: false,     // set after a supervised dry run (in the air)
+  ack: false,          // user confirmed the checklist
 };
+
+// settings saved by v1 (front sweep, global switch): keep the user's timing, re-confirm everything else
+function migrate(h) {
+  if (h && h.v === DEFAULTS.v) return { ...DEFAULTS, ...h };
+  const out = { ...DEFAULTS };
+  if (h && h.autoContinueSec) out.autoContinueSec = h.autoContinueSec;
+  return out;
+}
 
 // ------------------------------------------------------------------ G-code analysis
 function analyzeGcode(g) {
@@ -37,6 +58,9 @@ function analyzeGcode(g) {
   return { model: model.trim(), maxZ: isNaN(maxZ) ? null : maxZ, bbox, m18: m18 >= 0 && g.length - m18 < 2000 ? m18 + 1 : -1, harvested };
 }
 
+// clearance beside the part before the nozzle goes down (the toolhead body is wider than the nozzle)
+const margin = (maxZ) => (maxZ > 4 ? 35 : 10);
+
 // Reasons why a file cannot be harvested automatically ('' = OK)
 function checkHarvestable(info, cfg) {
   if (info.harvested) return 'File đã có sẵn quy trình gạt (bản sao _harvest), không chèn thêm';
@@ -44,9 +68,14 @@ function checkHarvestable(info, cfg) {
   if (info.maxZ == null) return 'Không đọc được chiều cao vật in';
   if (!info.bbox) return 'Không đọc được vị trí vật trên bàn (cần bật "bed leveling" khi slice)';
   if (info.m18 < 0) return 'Không tìm thấy điểm kết thúc G-code (M18)';
-  if (info.maxZ > cfg.maxHeight) return `Vật cao ${info.maxZ}mm > giới hạn ${cfg.maxHeight}mm`;
+  if (info.maxZ > cfg.maxHeight) return `Vật cao ${info.maxZ}mm > giới hạn ${cfg.maxHeight}mm (phải lọt khe trái)`;
   if (info.maxZ < cfg.pushZ + 0.5) return `Vật quá mỏng (${info.maxZ}mm) so với độ cao gạt ${cfg.pushZ}mm`;
-  if (info.bbox.y1 > cfg.maxBackY) return `Vật nằm quá sát mép sau (Y=${info.bbox.y1.toFixed(0)} > ${cfg.maxBackY}). Hãy xếp vật lên phía trước bàn khi slice`;
+  const b = info.bbox, m = margin(info.maxZ), back = (cfg.nudges || 0) * (cfg.nudge || 0);
+  if (b.x1 + m > 254) return `Vật quá sát mép phải (X=${b.x1.toFixed(0)}), đầu phun không hạ xuống bên phải vật được`;
+  if (b.x0 - m < cfg.leftX) return `Vật quá sát mép trái (X=${b.x0.toFixed(0)})`;
+  if (b.y0 - m < -10) return `Vật quá sát mép trước (Y=${b.y0.toFixed(0)})`;
+  if (b.y0 < cfg.clearYMin || b.y1 + back > cfg.clearYMax)
+    return `Vật phải nằm trong khoảng Y ${cfg.clearYMin}..${cfg.clearYMax - back}mm (hiện Y=${b.y0.toFixed(0)}..${b.y1.toFixed(0)})`;
   return '';
 }
 
@@ -54,24 +83,19 @@ function checkHarvestable(info, cfg) {
 // dry: everything happens in the air (Z never goes below the safe height) for a supervised test.
 function buildHarvest(info, cfg, { dry = false, home = false } = {}) {
   const r = (v) => Math.round(v * 100) / 100;
-  const b = info.bbox;
-  const tall = info.maxZ > 4;
-  // drop the nozzle behind the parts; the toolhead body is wide, so stay well clear of tall parts
-  const backY = Math.min(254, b.y1 + (tall ? 40 : 12));
-  const frontY = -5;
+  let { x0, y0, x1, y1 } = info.bbox;
+  const m = margin(info.maxZ);
   const safeZ = Math.min(250, info.maxZ + 10);
   const pushZ = dry ? safeZ : Math.max(0.8, cfg.pushZ);
-  const xs = [];
-  const xa = Math.max(5, b.x0 - 5), xb = Math.min(251, b.x1 + 5);
-  for (let x = xa; x < xb; x += cfg.spacing) xs.push(r(x));
-  if (!xs.length || xs[xs.length - 1] < xb - cfg.spacing / 2) xs.push(r(xb));
+  const nudge = Math.max(0, +cfg.nudge || 0), rounds = Math.max(0, Math.round(+cfg.nudges || 0));
+  const fN = Math.round(cfg.nudgeSpeed || 600), fP = Math.round(cfg.pushSpeed || 1200);
   const L = [];
   L.push(`; ===== P2S Bridge harvest${dry ? ' (DRY RUN - in the air)' : ''} =====`);
-  L.push(`; parts X${r(b.x0)}..${r(b.x1)} Y${r(b.y0)}..${r(b.y1)} max_z ${info.maxZ}, ${xs.length} lanes`);
+  L.push(`; part X${r(x0)}..${r(x1)} Y${r(y0)}..${r(y1)} max_z ${info.maxZ}: ${rounds} nudge rounds, then push left to X${cfg.leftX}`);
   if (home) L.push('G28 ; bed must be EMPTY');
   L.push('M400');
   // M73 R = minutes left, reported back by the printer: the server derives the harvest phase from it
-  // (R >= 2: cooling, R = 1: sweeping, then R0). Sweeping takes well under a minute.
+  // (R >= 2: cooling, R = 1: removing the part, then R0).
   const cool = dry ? 0 : Math.max(0, Math.round(cfg.coolMin));
   if (!dry) L.push(`M73 P100 R${cool + 1} ; P2S Bridge: harvest starts`);
   if (cool > 0) {
@@ -84,16 +108,33 @@ function buildHarvest(info, cfg, { dry = false, home = false } = {}) {
     }
     L.push('M106 P1 S0', 'M106 P2 S0', 'M106 P3 S0');
   }
-  L.push('M211 X0 Y0 Z0 ; allow Y<0 (as in the stock start G-code)');
+  L.push('M211 X0 Y0 Z0 ; soft limits off: the push ends past the left plate edge');
   L.push('G90');
   L.push(`G1 Z${r(safeZ)} F900`);
-  for (const x of xs) {
-    L.push(`G1 X${x} Y${r(backY)} F12000`);
-    L.push(`G1 Z${r(pushZ)} F600`);
-    L.push(`G1 Y${frontY} F${Math.round(cfg.pushSpeed)}`);
-    L.push(`G1 Z${r(safeZ)} F900`);
+  const at = (x, y) => { L.push(`G1 X${r(x)} Y${r(y)} F12000`); L.push(`G1 Z${r(pushZ)} F600`); };
+  const up = () => L.push(`G1 Z${r(safeZ)} F900`);
+  // 1) loosen: short nudges from the right, the left and the front (backwards, against the pins)
+  for (let k = 0; k < rounds && nudge > 0; k++) {
+    const ym = (y0 + y1) / 2;
+    L.push(`; nudge round ${k + 1}`);
+    at(x1 + m, ym); L.push(`G1 X${r(x1 - nudge)} F${fN}`); up(); x0 -= nudge; x1 -= nudge;
+    at(x0 - m, ym); L.push(`G1 X${r(x0 + nudge)} F${fN}`); up(); x0 += nudge; x1 += nudge;
+    at((x0 + x1) / 2, y0 - m); L.push(`G1 Y${r(y0 + nudge)} F${fN}`); up(); y0 += nudge; y1 += nudge;
   }
-  L.push(`G1 X128 Y${r(backY)} F12000`);
+  // 2) push it to the left, over the plate edge, in lanes across its depth
+  const ys = [];
+  const ya = y0 + 2, yb = y1 - 2;
+  if (yb <= ya) ys.push((y0 + y1) / 2);
+  else { for (let y = ya; y < yb; y += cfg.spacing) ys.push(y); if (yb - ys[ys.length - 1] > cfg.spacing / 2) ys.push(yb); }
+  L.push(`; push left, ${ys.length} lanes`);
+  for (const y of ys) { at(x1 + m, y); L.push(`G1 X${r(cfg.leftX)} F${fP}`); up(); }
+  if (dry) {
+    // calibration: run along the left gap over the whole allowed Y range, slowly, to watch for collisions
+    L.push(`; check the left gap Y${cfg.clearYMin}..${cfg.clearYMax}`);
+    L.push(`G1 X${r(cfg.leftX)} Y${r(cfg.clearYMin)} F6000`);
+    L.push(`G1 Y${r(cfg.clearYMax)} F3000`);
+  }
+  L.push(`G1 X128 Y${r(Math.min(230, y1 + m))} F12000`);
   if (!dry) L.push('M73 P100 R0');
   L.push('M211 X1 Y1 Z1');
   L.push('M400');
@@ -207,11 +248,11 @@ function inject3mf(src, dst, plate, cfg) {
     eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(central.length, 8); eocd.writeUInt16LE(central.length, 10);
     eocd.writeUInt32LE(pos - cdStart, 12); eocd.writeUInt32LE(cdStart, 16);
     write(eocd);
-    return { info, size: pos, lanes: buildHarvest(info, cfg).split('\n').filter((l) => /^G1 Y-/.test(l)).length };
+    return { info, size: pos, lanes: buildHarvest(info, cfg).split('\n').filter((l) => l.startsWith(`G1 X${Math.round(cfg.leftX * 100) / 100} F`)).length };
   } finally {
     fs.closeSync(fd);
     if (out !== undefined) fs.closeSync(out);
   }
 }
 
-module.exports = { DEFAULTS, analyzeGcode, analyze3mf, checkHarvestable, buildHarvest, inject3mf };
+module.exports = { DEFAULTS, migrate, analyzeGcode, analyze3mf, checkHarvestable, buildHarvest, inject3mf };

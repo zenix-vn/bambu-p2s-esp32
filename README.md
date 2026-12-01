@@ -104,25 +104,38 @@ warnings, when the connection is lost for more than 2 minutes, and when a file c
 
 ### 4. Automatic part removal (harvest)
 
-When enabled, the server inserts a sweep into each **queued** file, just before the final `M18`:
-fans on and wait for the PEI plate to cool (default 15 min) → raise the nozzle above the part → for each lane,
-move **behind** the part, lower the nozzle (default 2 mm), push straight to the front edge (Y = −5), raise again.
-After the job, the queue counts down (default 90 s, can be stopped) and starts the next file.
+Chosen **per print**: the print dialog (web and Android) has a switch "Tự gạt vật khi in xong" (remove the part when done).
+When it is on, the server inserts a removal sequence into the print file, just before the final `M18`:
 
-Why it must be inside the job: the stock P2S end G-code turns the motors off (`M18`). Moving afterwards needs
-homing, and `G28` probes Z in the middle of the bed — straight into the part.
+1. fans on, wait for the PEI plate to cool (default 20 min);
+2. loosen the part with short nudges (default 3 rounds of 3 mm) from the right, from the left and from the front
+   (pushing backwards);
+3. push the part to the **left**, over the plate edge, in lanes across its depth, so it drops into the gap between the plate
+   and the chamber wall on the camera side.
 
-Steps to enable (it is off by default):
+The nozzle never pushes towards the front: the PEI sheet is held only by magnets and two pins at its back edge, and the first
+real test (pushing to the front) dragged the whole sheet out. No need to open the door.
 
-1. Prepare the printer: remove/open the front door **and** turn off door detection; place a catch bin in front; use a PEI plate.
-2. With an **empty bed**, press **Chạy thử trên không** (dry run, everything happens in the air) and watch the path; if correct press **Đường đi đúng**.
-3. Tick the checklist, then enable harvest.
-4. Add files to the **queue from the server** (files already on the printer's USB cannot be modified).
-   Each file must be sliced for the P2S with **bed leveling on** (the part position is read from `G29`),
-   be 2.5–60 mm tall and lie in front of Y = 200. Files that do not qualify wait for manual bed clearing.
+Why it must be inside the job: the stock P2S end G-code turns the motors off (`M18`). Moving afterwards needs homing, and
+`G28` probes Z in the middle of the bed, straight into the part.
 
-A failed print pauses the queue and no sweep happens. Watch the first real runs: brims and very tall,
-narrow parts are the usual trouble; raise `pushZ` if the nozzle drags on the brim.
+Before the switch can be used (web app → **Log → Gạt vật**):
+
+1. Tick the checklist: PEI sheet on both back pins, left gap clear, parts on the chamber floor are removed regularly,
+   files sliced with bed leveling.
+2. With an **empty bed**, run the **dry run**. Everything happens in the air: the nudges, the push to the left, then a slow run
+   along the left gap over the allowed Y range. Confirm with **Đường đi đúng** if nothing collides. Changing the push target X
+   or the Y range requires a new dry run.
+
+Requirements per file: sliced for the P2S with **bed leveling on** (the part position is read from `G29`), not taller than the
+limit (default 30 mm, it has to drop through the gap), inside the allowed Y range and far enough from the right and left edges
+for the toolhead to go down beside it. A server file that does not qualify is refused when printing with the switch on; a file
+on the printer's USB is downloaded through the ESP32, checked, patched and copied back as `<name>_harvest.gcode.3mf`
+(the original is never modified); if it does not qualify it is printed without removal and you get a warning.
+
+While the sweep runs, the status screen (web and app) shows the phase with a countdown: finishing → cooling → removing the
+part → done. In the queue, the next file starts automatically after a countdown (default 90 s, can be stopped) only when the
+previous print had the removal enabled. A failed print pauses the queue.
 
 ### 5. Android app
 
@@ -251,25 +264,34 @@ khi mất kết nối quá 2 phút, và khi chép file xong.
 
 ### 4. Tự gạt vật khỏi bàn (harvest)
 
-Khi bật, server chèn đoạn gạt vào mỗi file **trong hàng đợi**, ngay trước lệnh `M18` cuối cùng:
-bật quạt và chờ bàn PEI nguội (mặc định 15 phút) → nâng đầu in cao hơn vật → với từng làn, đi tới **phía sau** vật,
-hạ đầu in xuống (mặc định 2 mm), gạt thẳng ra mép trước (Y = −5), rồi nâng lên.
-In xong, hàng đợi đếm ngược (mặc định 90 giây, có thể dừng) rồi in file kế tiếp.
+Chọn **cho từng lần in**: hộp thoại in (web và app Android) có công tắc **Tự gạt vật khi in xong**. Khi bật, server chèn quy trình
+gạt vào file in, ngay trước lệnh `M18` cuối cùng:
 
-Vì sao phải chèn vào file in: G-code kết thúc của P2S tắt động cơ (`M18`). Muốn di chuyển sau đó phải về gốc,
-mà `G28` dò trục Z ở giữa bàn — đâm thẳng vào vật in.
+1. bật quạt, chờ bàn PEI nguội (mặc định 20 phút);
+2. đẩy nhẹ cho vật bong khỏi tấm PEI (mặc định 3 vòng, mỗi lần 3 mm): từ bên phải, từ bên trái và từ phía trước đẩy ra sau;
+3. đẩy vật sang **trái** qua mép bàn theo nhiều đường, để vật rơi xuống khe giữa bàn và thành máy (phía đặt camera).
 
-Các bước để bật (mặc định tắt):
+Đầu in không bao giờ đẩy ra phía trước: tấm PEI chỉ giữ bằng nam châm và 2 chốt ở mép sau. Lần test thật đầu tiên (đẩy ra trước)
+đã kéo cả tấm PEI ra cửa. Không cần mở cửa máy in.
 
-1. Chuẩn bị máy in: tháo/mở cửa trước **và** tắt phát hiện cửa; đặt khay hứng phía trước; dùng bàn PEI.
-2. Khi **bàn trống**, bấm **Chạy thử trên không** (mọi chuyển động ở trên không) và quan sát đường đi; đúng thì bấm **Đường đi đúng**.
-3. Tick checklist, rồi bật chức năng gỡ vật.
-4. Thêm file vào **hàng đợi từ server** (file có sẵn trong USB máy in không sửa được).
-   File phải slice cho P2S và **bật bed leveling** (vị trí vật lấy từ dòng `G29`),
-   cao 2.5–60 mm và nằm trước Y = 200. File không đạt sẽ chờ bạn dọn bàn bằng tay.
+Vì sao phải chèn vào file in: G-code kết thúc của P2S tắt động cơ (`M18`). Muốn di chuyển sau đó phải về gốc, mà `G28` dò trục Z ở
+giữa bàn, đâm thẳng vào vật in.
 
-In lỗi thì hàng đợi tự dừng và không gạt. Hãy đứng xem vài lần chạy thật đầu tiên: brim và vật cao, nhỏ chân
-là những trường hợp hay gặp vấn đề; tăng `pushZ` nếu vòi in quẹt vào brim.
+Trước khi dùng được công tắc (web app → **Nhật ký → Gạt vật**):
+
+1. Tick checklist: tấm PEI lắp đúng 2 chốt sau, khe trái thông thoáng, thường xuyên lấy vật rơi dưới đáy buồng in,
+   slice có bật bed leveling.
+2. Khi **bàn trống**, bấm **Chạy thử trên không**: máy chạy các lần đẩy nhẹ, đẩy sang trái, rồi đi chậm dọc khe trái trong vùng Y
+   cho phép, tất cả ở trên cao. Không va chạm gì thì bấm **Đường đi đúng**. Đổi "Đẩy tới X" hoặc vùng Y thì phải chạy thử lại.
+
+Yêu cầu với file: slice cho P2S và **bật bed leveling** (vị trí vật lấy từ dòng `G29`), không cao quá giới hạn (mặc định 30 mm,
+vật phải lọt khe), nằm trong vùng Y cho phép và đủ xa mép trái/phải để đầu in hạ xuống cạnh vật. File trên server không đạt sẽ bị
+từ chối khi bật công tắc. File trong USB máy in được tải về qua ESP32, kiểm tra, chèn quy trình gạt và chép lại thành
+`<tên>_harvest.gcode.3mf` (file gốc giữ nguyên); nếu không đạt thì vẫn in file gốc, không gạt, và có cảnh báo.
+
+Trong lúc gạt, màn hình trạng thái (web và app) hiện giai đoạn kèm đếm ngược: đang kết thúc in → chờ nguội → đang gạt → đã gạt.
+Trong hàng đợi, file kế tiếp chỉ tự in sau khi đếm ngược (mặc định 90 giây, có thể dừng) nếu lần in trước có bật gạt vật.
+In lỗi thì hàng đợi tự dừng.
 
 ### 5. App Android
 

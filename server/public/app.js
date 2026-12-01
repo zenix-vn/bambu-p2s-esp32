@@ -68,7 +68,7 @@ function connectWs() {
       case 'files': S.printerFiles[m.path] = { items: m.items, at: m.at }; renderSd(); break;
       case 'pmeta': S.pmeta = S.pmeta || {}; if (m.meta) S.pmeta[m.path] = m.meta; else delete S.pmeta[m.path]; renderSd(); renderQueue(); break;
       case 'files_server': S.files = m.files; renderServerFiles(); break;
-      case 'settings': S.settings = m.settings; renderDevice(); renderSettings(); break;
+      case 'settings': S.settings = m.settings; renderDevice(); renderSettings(); if (m.settings.harvest) renderHarvest({ cfg: m.settings.harvest }); break;
       case 'queue': S.queue = m.queue; renderQueue(); break;
       case 'history_changed': if (!$('#tab-history').classList.contains('hidden')) loadHistory(); break;
       case 'camera': S.snapshot = m.snapshot; renderCam(); break;
@@ -297,6 +297,9 @@ function openPrintDialog({ serverFile, sdPath }) {
       <div class="opt"><span>Timelapse</span><input type="checkbox" id="oTl" ${st.defaultTimelapse ? 'checked' : ''}></div>
       <div class="opt"><span>Hiệu chỉnh lưu lượng (flow)</span><input type="checkbox" id="oFlow" ${st.defaultFlowCali ? 'checked' : ''}></div>
       <div class="opt"><span>Hiệu chỉnh rung (vibration)</span><input type="checkbox" id="oVib" ${st.defaultVibrationCali ? 'checked' : ''}></div>
+      <div class="opt"><span>${ic('sweep')} Tự gạt vật khi in xong</span><input type="checkbox" id="oHv" ${hvReady() ? '' : 'disabled'}></div>
+      <p class="small muted" style="margin:2px 0 0">${hvReady() ? 'Chờ bàn nguội rồi đẩy vật sang khe trái.' + (serverFile ? '' : ' File trong USB sẽ được tải về, chèn quy trình gạt và chép lại thành bản sao _harvest.')
+        : 'Chưa dùng được: xác nhận checklist và chạy thử trong Nhật ký → Gạt vật.'}</p>
       <div class="row gap" style="margin-top:14px">
         ${serverFile ? `<button class="btn" id="dCopy">Chỉ chép vào máy in</button><button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">Chép & in ngay</button>`
           : `<button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">In ngay</button>`}
@@ -314,7 +317,7 @@ function openPrintDialog({ serverFile, sdPath }) {
         sels.forEach((s) => (mapping[+s.dataset.fid - 1] = +s.value));
       } else if ($('#mapText')) mapping = $('#mapText').value.split(',').map((x) => parseInt(x.trim(), 10)).filter((x) => !isNaN(x));
       return { useAms: $('#oAms').checked, amsMapping: mapping, bedLeveling: $('#oLevel').checked, timelapse: $('#oTl').checked,
-        flowCali: $('#oFlow').checked, vibrationCali: $('#oVib').checked };
+        flowCali: $('#oFlow').checked, vibrationCali: $('#oVib').checked, harvest: !!($('#oHv') && $('#oHv').checked) };
     };
     const plateNo = () => ($('#plateNum') ? +$('#plateNum').value || 1 : plate);
     if ($('#dQueue')) $('#dQueue').onclick = act(async () => {
@@ -331,8 +334,10 @@ function openPrintDialog({ serverFile, sdPath }) {
         await api(`/api/files/${serverFile.id}/send`, { method: 'POST', body: { print: true, plate: plateNo(), options: options() } });
         closeDlg(); toast('Đang chép vào máy in, sẽ tự in khi xong…', 4000); document.querySelector('nav [data-tab=print]').click();
       } else {
-        await api('/api/printer/print', { method: 'POST', body: { path: sdPath, plate: plateNo(), options: options() } });
-        closeDlg(); toast('Đã gửi lệnh in'); document.querySelector('nav [data-tab=status]').click();
+        const o = options();
+        await api('/api/printer/print', { method: 'POST', body: { path: sdPath, plate: plateNo(), options: o } });
+        closeDlg(); toast(o.harvest ? 'Đang tải file từ USB để chèn quy trình gạt, sẽ tự in khi xong…' : 'Đã gửi lệnh in', 5000);
+        document.querySelector(`nav [data-tab=${o.harvest ? 'print' : 'status'}]`).click();
       }
     });
   };
@@ -535,42 +540,36 @@ setInterval(() => {
   } else box.classList.add('hidden');
 }, 1000);
 
-// ---- harvest settings
+// ---- harvest (part removal) settings
+const hvReady = () => { const h = (S.hv && S.hv.cfg) || (S.settings || {}).harvest || {}; return !!(h.ack && h.dryRunOk); };
+const HV_FIELDS = [['#hvCool', 'coolMin'], ['#hvZ', 'pushZ'], ['#hvNudge', 'nudge'], ['#hvRounds', 'nudges'], ['#hvPush', 'pushSpeed'],
+  ['#hvH', 'maxHeight'], ['#hvLeft', 'leftX'], ['#hvYMin', 'clearYMin'], ['#hvYMax', 'clearYMax'], ['#hvSec', 'autoContinueSec']];
 function renderHarvest(r) {
   if (r) S.hv = r;
   const h = (S.hv || {}).cfg;
   if (!h) return;
-  const set = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
-  set('#hvCool', h.coolMin); set('#hvZ', h.pushZ); set('#hvSp', h.spacing); set('#hvH', h.maxHeight); set('#hvY', h.maxBackY); set('#hvSec', h.autoContinueSec);
-  document.querySelectorAll('.hvck').forEach((c) => (c.checked = c.checked || h.ack));
-  $('#hvOn').checked = !!h.enabled;
-  $('#hvOn').disabled = !(h.ack && h.dryRunOk);
+  for (const [id, k] of HV_FIELDS) if (document.activeElement !== $(id)) $(id).value = h[k];
+  document.querySelectorAll('.hvck').forEach((c) => (c.checked = !!h.ack));
   const why = [!h.ack && 'tick đủ 4 ô trong checklist', !h.dryRunOk && 'chạy thử rồi bấm "Đường đi đúng"'].filter(Boolean);
-  $('#hvWhy').textContent = why.length ? 'Để bật được: ' + why.join(', ') + '.' : '';
-  $('#hvState').textContent = S.hv.active ? '— đang BẬT' : h.dryRunOk ? '— tắt (đã chạy thử)' : '— tắt (chưa chạy thử)';
-  $('#hvState').style.color = S.hv.active ? '#22c55e' : '';
+  $('#hvWhy').innerHTML = why.length ? `<span class="muted">Để dùng được: ${why.join(', ')}.</span>` : '<span style="color:#22c55e">Sẵn sàng: bật "Tự gạt vật khi in xong" khi gửi lệnh in.</span>';
+  $('#hvState').textContent = hvReady() ? '— sẵn sàng' : h.dryRunOk ? '— chưa xác nhận checklist' : '— chưa chạy thử';
+  $('#hvState').style.color = hvReady() ? '#22c55e' : '';
 }
 const hvPost = (body) => api('/api/harvest', { method: 'POST', body }).then(renderHarvest);
-for (const [id, k] of [['#hvCool', 'coolMin'], ['#hvZ', 'pushZ'], ['#hvSp', 'spacing'], ['#hvH', 'maxHeight'], ['#hvY', 'maxBackY'], ['#hvSec', 'autoContinueSec']])
-  $(id).onchange = act(async () => { await hvPost({ [k]: +$(id).value }); toast('Đã lưu'); });
+for (const [id, k] of HV_FIELDS) $(id).onchange = act(async () => { await hvPost({ [k]: +$(id).value }); toast('Đã lưu'); });
 document.querySelectorAll('.hvck').forEach((c) => (c.onchange = act(async () => {
-  const all = [...document.querySelectorAll('.hvck')].every((x) => x.checked);
-  await hvPost({ ack: all, ...(all ? {} : { enabled: false }) });
+  await hvPost({ ack: [...document.querySelectorAll('.hvck')].every((x) => x.checked) });
 })));
 $('#hvDry').onclick = act(async () => {
   if (!confirm('CHẠY THỬ quy trình gạt trên không?\n\n• Bàn in phải TRỐNG (máy sẽ về gốc G28)\n• Máy không được đang in\n• Hãy đứng quan sát, sẵn sàng tắt máy nếu có gì bất thường')) return;
   if (!confirm('Xác nhận lần nữa: bàn in đang trống và bạn đang đứng cạnh máy?')) return;
   await api('/api/harvest/dryrun', { method: 'POST', body: { confirm: true } });
-  toast('Đã gửi lệnh chạy thử. Quan sát đầu in: hạ xuống phía sau vùng vật rồi đi ra phía trước.', 6000);
+  toast('Đã gửi lệnh chạy thử. Quan sát: đẩy nhẹ từ phải, trái, trước; đẩy sang trái qua mép bàn; rồi đi dọc mép trái.', 7000);
 });
 $('#hvDryOk').onclick = act(async () => {
-  if (!confirm('Đầu in đã đi đúng đường: vào phía sau, đi thẳng ra mép trước, không va chạm gì?')) return;
+  if (!confirm('Đầu in đã đi đúng đường, tới được khe trái và không va chạm gì?')) return;
   renderHarvest(await api('/api/harvest/dryrun-ok', { method: 'POST' }));
-  toast('Đã ghi nhận. Giờ có thể bật tự gạt sản phẩm.');
-});
-$('#hvOn').onchange = act(async () => {
-  if ($('#hvOn').checked && !confirm('Bật tự gạt sản phẩm cho hàng đợi? Máy sẽ tự in file kế tiếp sau khi gạt.')) { $('#hvOn').checked = false; return; }
-  await hvPost({ enabled: $('#hvOn').checked });
+  toast('Đã ghi nhận.');
 });
 
 $('#qPaused').onchange = act(async () => { S.queue = await api('/api/queue/pause', { method: 'POST', body: { paused: $('#qPaused').checked } }); renderQueue(); });

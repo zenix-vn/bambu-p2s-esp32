@@ -135,26 +135,32 @@
         <div id="qWait" class="hidden"><button class="btn primary" id="btnQGo" style="width:100%"><svg class="ic"><use href="/icons.svg#check"/></svg> Đã dọn bàn — in file kế tiếp</button></div>
         <div id="queueList" class="list"></div>
         <div id="qAuto" class="warn hidden"></div>
-        <details id="hvBox" style="margin-top:12px"><summary><b class="hd"><svg class="ic"><use href="/icons.svg#sweep"/></svg> Tự gạt sản phẩm khi in xong</b> <span id="hvState" class="small muted"></span></summary>
-          <p class="small muted">Khi in xong, máy chờ bàn PEI nguội rồi dùng đầu phun gạt sản phẩm ra phía trước, sau đó tự in file kế tiếp trong hàng đợi.
-            Quy trình được chèn vào cuối G-code (trước lệnh tắt động cơ), vì sau khi in xong P2S tắt động cơ và việc về gốc sẽ đâm vào vật in.</p>
+        <details id="hvBox" style="margin-top:12px"><summary><b class="hd"><svg class="ic"><use href="/icons.svg#sweep"/></svg> Gạt vật khi in xong</b> <span id="hvState" class="small muted"></span></summary>
+          <p class="small muted">Chọn cho <b>từng lần in</b> (công tắc "Tự gạt vật khi in xong" trong hộp thoại in). In xong, máy chờ bàn PEI nguội,
+            dùng đầu phun đẩy nhẹ vật từ phải, trái và từ phía trước ra sau để vật bong khỏi tấm PEI, rồi đẩy vật sang <b>trái</b>
+            qua mép bàn để rơi xuống khe giữa bàn và thành máy (phía camera). Không bao giờ đẩy ra phía trước, vì tấm PEI chỉ có chốt ở mép sau.
+            Quy trình được chèn vào cuối G-code (trước lệnh tắt động cơ). Không cần mở cửa máy in.</p>
           <div class="small" style="margin:8px 0"><b>Checklist bắt buộc</b></div>
-          <label class="opt"><span>Đã tháo hoặc mở cửa trước của máy in</span><input type="checkbox" class="hvck"></label>
-          <label class="opt"><span>Đã tắt "phát hiện cửa mở" trong cài đặt máy in</span><input type="checkbox" class="hvck"></label>
-          <label class="opt"><span>Có thùng/máng hứng sản phẩm rơi phía trước máy</span><input type="checkbox" class="hvck"></label>
-          <label class="opt"><span>Khi slice: xếp vật lên phía trước bàn, cao ≤ giới hạn bên dưới, bật bed leveling</span><input type="checkbox" class="hvck"></label>
+          <label class="opt"><span>Tấm PEI lắp đúng 2 chốt phía sau</span><input type="checkbox" class="hvck"></label>
+          <label class="opt"><span>Khe hở bên trái bàn (phía camera) thông, không có dây hay vật cản</span><input type="checkbox" class="hvck"></label>
+          <label class="opt"><span>Tôi sẽ lấy các vật đã rơi dưới đáy buồng in ra thường xuyên</span><input type="checkbox" class="hvck"></label>
+          <label class="opt"><span>Khi slice: bật bed leveling, vật thấp hơn giới hạn và nằm trong vùng Y cho phép</span><input type="checkbox" class="hvck"></label>
           <div class="small" style="margin:12px 0 4px"><b>Thông số</b></div>
-          <div class="opt"><span>Chờ bàn nguội (phút)</span><input id="hvCool" type="number" min="0" max="60" style="width:80px;margin:0"></div>
-          <div class="opt"><span>Độ cao đầu phun khi gạt (mm)</span><input id="hvZ" type="number" step="0.1" min="0.8" max="10" style="width:80px;margin:0"></div>
-          <div class="opt"><span>Khoảng cách giữa các lượt gạt (mm)</span><input id="hvSp" type="number" min="8" max="60" style="width:80px;margin:0"></div>
-          <div class="opt"><span>Chiều cao vật tối đa (mm)</span><input id="hvH" type="number" min="5" max="150" style="width:80px;margin:0"></div>
-          <div class="opt"><span>Vật phải nằm trước Y = (mm)</span><input id="hvY" type="number" min="100" max="230" style="width:80px;margin:0"></div>
-          <div class="opt"><span>Đếm ngược trước khi in tiếp (giây)</span><input id="hvSec" type="number" min="30" max="1800" style="width:80px;margin:0"></div>
-          <div class="small" style="margin:12px 0 4px"><b>Chạy thử (bắt buộc trước khi bật)</b></div>
-          <p class="small muted">Bàn phải <b>trống</b>. Máy sẽ về gốc rồi chạy đúng đường gạt nhưng <b>ở trên không</b> (cao hơn vật 10mm) để bạn quan sát. Chỉ chạy khi máy không in.</p>
+          <div class="opt"><span>Chờ bàn nguội (phút)</span><input id="hvCool" type="number" min="0" max="60" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Độ cao đầu phun khi đẩy (mm)</span><input id="hvZ" type="number" min="0.8" max="10" step="0.1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Mỗi lần đẩy nhẹ để làm bong (mm)</span><input id="hvNudge" type="number" min="0" max="10" step="0.5" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Số vòng đẩy nhẹ (phải, trái, trước)</span><input id="hvRounds" type="number" min="0" max="6" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Tốc độ đẩy sang trái (mm/phút)</span><input id="hvPush" type="number" min="300" max="6000" step="100" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Chiều cao vật tối đa (mm, phải lọt khe)</span><input id="hvH" type="number" min="3" max="120" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Đẩy tới X = (mm, qua mép trái)</span><input id="hvLeft" type="number" min="-30" max="0" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Vùng Y cho phép: từ (mm)</span><input id="hvYMin" type="number" min="-10" max="200" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Vùng Y cho phép: đến (mm)</span><input id="hvYMax" type="number" min="50" max="256" step="1" style="width:80px;margin:0"></div>
+          <div class="opt"><span>Đếm ngược trước khi in file kế tiếp (giây)</span><input id="hvSec" type="number" min="30" max="1800" step="1" style="width:80px;margin:0"></div>
+          <div class="small" style="margin:12px 0 4px"><b>Chạy thử (bắt buộc)</b></div>
+          <p class="small muted">Bàn phải <b>trống</b>. Máy về gốc rồi chạy đúng đường gạt nhưng <b>ở trên không</b> (cao hơn vật 10mm), sau đó đi chậm dọc mép trái
+            trong vùng Y cho phép để kiểm tra đầu in không va vào đâu. Đổi "Đẩy tới X" hoặc vùng Y thì phải chạy thử lại.</p>
           <div class="row gap"><button class="btn" id="hvDry"><svg class="ic"><use href="/icons.svg#play"/></svg> Chạy thử trên không</button><button class="btn" id="hvDryOk"><svg class="ic"><use href="/icons.svg#check"/></svg> Đường đi đúng</button></div>
-          <div class="opt" style="margin-top:10px"><span><b>Bật tự gạt sản phẩm</b></span><input type="checkbox" id="hvOn"></div>
-          <div id="hvWhy" class="small muted"></div>
+          <div id="hvWhy" class="small" style="margin-top:8px"></div>
         </details>
       </div>
       <div class="card">
