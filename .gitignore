@@ -7,3 +7,4 @@ firmware/sdkconfig.*
 server/node_modules/
 server/data/
 server/.env
+.DS_Store

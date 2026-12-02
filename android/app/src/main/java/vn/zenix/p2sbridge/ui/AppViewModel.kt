@@ -57,6 +57,8 @@ data class UiState(
     val harvestReady: Boolean = false,
     /** settings.harvest from the server (checklist, dry run, sweep parameters) */
     val harvestCfg: JSONObject? = null,
+    /** AI watching / suggestions (OpenRouter on the server) */
+    val ai: AiState? = null,
 )
 
 /** Can plate N of a server file be swept (material, size, position)? */
@@ -150,11 +152,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     logs = (0 until (m.optJSONArray("log")?.length() ?: 0)).map { Parse.log(m.getJSONArray("log").getJSONObject(it)) },
                     bedLevelingDefault = m.optJSONObject("settings")?.optBoolean("defaultBedLeveling", true) ?: true,
                     harvestReady = harvestReady(m.optJSONObject("settings")),
+                    ai = Ai.state(m.optJSONObject("ai")) ?: s.ai,
                     harvestCfg = m.optJSONObject("settings")?.optJSONObject("harvest"),
                     pmeta = m.optJSONObject("pmeta")?.let { o -> o.keys().asSequence().mapNotNull { k -> Parse.pmeta(o.optJSONObject(k))?.let { k to it } }.toMap() } ?: emptyMap(),
                 )
             }
             "status" -> _ui.update { it.copy(status = Parse.status(m.optJSONObject("status"))) }
+            "ai" -> _ui.update { it.copy(ai = Ai.state(m.optJSONObject("ai"))) }
             "settings" -> _ui.update { it.copy(harvestReady = harvestReady(m.optJSONObject("settings")), harvestCfg = m.optJSONObject("settings")?.optJSONObject("harvest")) }
             "device" -> _ui.update { it.copy(device = Parse.device(m.optJSONObject("device"))) }
             "job" -> {
@@ -319,6 +323,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun printFromSd(path: String, plate: Int, o: PrintOptions) = launchSafe {
         api.post("/api/printer/print", JSONObject().put("path", path).put("plate", plate).put("options", o.json()))
         toast(if (o.harvest) "Đang tải file từ USB để chèn quy trình gạt, sẽ tự in khi xong…" else "Đã gửi lệnh in")
+    }
+
+    // ------------------------------------------------------------ AI
+    fun aiCheckNow() = launchSafe {
+        toast("AI đang xem camera…")
+        val r = api.post("/api/ai/check")
+        toast("AI: ${Ai.VERDICT[r.optString("verdict")] ?: r.optString("verdict")} · ${r.optString("summary")}")
+    }
+
+    private fun applied(r: JSONObject) {
+        val ok = r.optJSONArray("applied")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        val bad = r.optJSONArray("failed")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        toast(if (ok.isNotEmpty()) "Đã áp dụng: ${ok.joinToString(", ")}" else "Không áp dụng được: ${bad.joinToString(", ")}")
+    }
+
+    fun aiApplySuggestion(id: String) = launchSafe { applied(api.post("/api/ai/apply", JSONObject().put("suggestion", id))) }
+    fun aiDismiss(id: String) = launchSafe { api.post("/api/ai/suggestions/$id/dismiss") }
+    fun aiApplyActions(list: List<AiAction>) = launchSafe {
+        applied(api.post("/api/ai/apply", JSONObject().put("actions", JSONArray(list.map { it.json() }))))
+    }
+
+    /** advice for a server file (fileId) or a file on the printer USB (path); throws on error */
+    suspend fun aiAdvise(fileId: String?, path: String?, plate: Int, material: String? = null, force: Boolean = false): AiAdvice {
+        val b = JSONObject().put("plate", plate).put("force", force)
+        if (fileId != null) b.put("fileId", fileId)
+        if (path != null) b.put("path", path)
+        if (material != null) b.put("material", material)
+        return Ai.advice(api.post("/api/ai/advise", b))
     }
 
     fun loadHistory() = launchSafe { _ui.update { it.copy(history = Parse.history(api.get("/api/history"))) } }

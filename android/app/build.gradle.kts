@@ -12,8 +12,8 @@ android {
         applicationId = "vn.zenix.p2sbridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.2"
+        versionCode = 7
+        versionName = "1.4.0"
     }
 
     buildTypes {

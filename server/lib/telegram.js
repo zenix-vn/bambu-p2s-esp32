@@ -7,7 +7,7 @@ class Telegram {
     this.cfgFile = cfgFile;
     this.onCommand = onCommand;
     this.onCallback = null; // set by the server: async (data) => answer text
-    const defEvents = { start: true, finish: true, failed: true, pause: true, resume: false, hms: true, offline: true, upload: true, humidity: true };
+    const defEvents = { start: true, finish: true, failed: true, pause: true, resume: false, hms: true, offline: true, upload: true, humidity: true, ai: true };
     const saved = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
     this.cfg = Object.assign({ token: '', chatId: '', enabled: true }, saved);
     this.cfg.events = Object.assign({}, defEvents, saved.events || {});

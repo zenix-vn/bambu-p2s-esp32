@@ -37,9 +37,21 @@ function dot(hex) {
   return best[0];
 }
 
+// Telegram HTML card -> plain text for phone notifications (drops the title line and the progress bar)
+function htmlToText(html) {
+  return String(html)
+    .replace(/<br\s*\/?>/g, '\n')
+    .replace(/<blockquote[^>]*>/g, '\n').replace(/<\/blockquote>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .split('\n').map((l) => l.trim()).filter((l) => l && !/^[▰▱]/.test(l))
+    .slice(1).join('\n');
+}
+
 class Notifier {
-  constructor(tg, { stateFile, thumbFor, metaFor, baseUrl, log, liveShot, describe, settings }) {
+  constructor(tg, { stateFile, thumbFor, metaFor, baseUrl, log, liveShot, describe, settings, onEvent }) {
     this.tg = tg;
+    this.onEvent = onEvent || (() => {});
     this.thumbFor = thumbFor;
     this.metaFor = metaFor || (() => null);
     this.baseUrl = baseUrl;
@@ -117,12 +129,18 @@ class Notifier {
   }
 
   // photo: false | 'thumb' (model preview) | 'live' (camera snapshot, falls back to thumb)
-  async send(event, title, html, photo, p, withPhotoButton = true) {
+  // data: extra fields for the app event; data.tgButtons: an extra row of Telegram buttons (not sent to the app)
+  async send(event, title, html, photo, p, withPhotoButton = true, data = null) {
+    const { tgButtons, ...extra } = data || {};
+    // every event also goes to the app (push notification), whatever the Telegram settings are
+    try { this.onEvent({ event: event || 'info', title, text: htmlToText(html), task: (p && p.task) || '', live: photo === 'live', data: extra }); } catch {}
     if (!this.tg.ready() || !this.tg.cfg.enabled || (event && !this.tg.cfg.events[event])) return;
     let file = null;
     if (photo === 'live' && this.liveShot) file = await this.liveShot().catch(() => null);
     if (!file && photo && p) file = this.thumbFor(p.task, this.plateOf(p));
-    const ok = await this.tg.notify(event, html, file, this.buttons(withPhotoButton));
+    const btns = this.buttons(withPhotoButton);
+    if (tgButtons) btns.unshift(tgButtons);
+    const ok = await this.tg.notify(event, html, file, btns);
     if (ok) this.log(`Telegram: ${title}`);
   }
 
@@ -228,4 +246,4 @@ class Notifier {
   }
 }
 
-module.exports = { Notifier, bar, dot };
+module.exports = { Notifier, bar, dot, htmlToText };

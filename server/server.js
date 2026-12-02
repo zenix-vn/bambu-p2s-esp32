@@ -11,6 +11,8 @@ const { spawn } = require('child_process');
 const { parse3mf } = require('./lib/threemf');
 const { Telegram } = require('./lib/telegram');
 const { Notifier } = require('./lib/notifier');
+const { Ai, ISSUE_VN, actionText } = require('./lib/ai');
+const { readSettings } = require('./lib/threemf');
 const { Hms } = require('./lib/hms');
 const { History } = require('./lib/history');
 const harvest = require('./lib/harvest');
@@ -210,7 +212,31 @@ const tg = new Telegram(path.join(DATA_DIR, 'telegram.json'), async (cmd) => {
 Thông báo tự động: bắt đầu in, in xong, in lỗi, tạm dừng, cảnh báo HMS, mất kết nối, chép file.`);
   }
 });
-const notifier = new Notifier(tg, { stateFile: path.join(DATA_DIR, 'notify-state.json'), thumbFor, metaFor: (t, pl) => planFor(t, pl), baseUrl: PUBLIC_URL, log: (t) => log(t),
+// ---------------------------------------------------------------- app events (push notifications for the Android app)
+// Kept in a small ring so a phone that was offline can fetch what it missed (GET /api/events?since=<id>).
+const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
+const events = (() => { try { return JSON.parse(fs.readFileSync(EVENTS_FILE, 'utf8')); } catch { return []; } })();
+let eventsSaveTimer = null;
+function saveEvents() {
+  clearTimeout(eventsSaveTimer);
+  eventsSaveTimer = setTimeout(() => { try { fs.writeFileSync(EVENTS_FILE, JSON.stringify(events)); } catch {} }, 500);
+}
+function pushEvent({ event, title, text, task, live, data }) {
+  const last = events.length ? events[events.length - 1].id : 0;
+  const ev = { id: Math.max(now(), last + 1), at: now(), event, title, text, task, ...(data && Object.keys(data).length ? { data } : {}) };
+  events.push(ev);
+  if (events.length > 100) events.splice(0, events.length - 100);
+  saveEvents();
+  broadcast({ t: 'event', ev });
+  // attach a camera photo when the event asks for one (finish, failed, pause)
+  if (live && state.device.online) takeSnapshot(10000).then((sn) => {
+    ev.photoAt = sn.at;
+    saveEvents();
+    broadcast({ t: 'event', ev });
+  }).catch(() => {});
+}
+
+const notifier = new Notifier(tg, { onEvent: pushEvent, stateFile: path.join(DATA_DIR, 'notify-state.json'), thumbFor, metaFor: (t, pl) => planFor(t, pl), baseUrl: PUBLIC_URL, log: (t) => log(t),
   liveShot: () => takeSnapshot(10000).then(() => SNAP_FILE), describe: (p) => (p && p.problems) || [], settings });
 
 // ---------------------------------------------------------------- HMS, history, queue, shares
@@ -471,6 +497,9 @@ tg.onCallback = async (data) => {
     else await tg.send(html, tg.cfg.chatId, notifier.buttons());
     return '';
   }
+  if (data.startsWith('ai_apply:')) { const r = await aiApplySuggestion(data.slice(9)); return r.applied.length ? `Đã áp dụng: ${r.applied.join(', ')}` : 'Không áp dụng được'; }
+  if (data === 'ai_resume') { await sendMqtt(COMMANDS.resume()); log('Lệnh: resume (Telegram, sau khi AI tạm dừng)'); return 'Đã gửi lệnh tiếp tục'; }
+  if (data === 'ai_stop') { await sendMqtt(COMMANDS.stop()); log('Lệnh: stop (Telegram, sau khi AI tạm dừng)'); return 'Đã dừng bản in'; }
   if (data === 'queue_go') { const j = queueGo(); return `Đang chép & in: ${j.printerName}`; }
   if (data === 'queue_pause') { state.queue.paused = true; state.queue.waitingClear = false; state.queue.autoAt = 0; saveQueue(); return 'Đã tạm dừng hàng đợi'; }
   if (data === 'queue_now') { if (!state.queue.autoAt) return 'Không có lệnh nào đang chờ'; state.queue.autoAt = now(); queueTick(state.status); return 'Bắt đầu in tiếp'; }
@@ -656,6 +685,229 @@ Object.assign(COMMANDS, {
   dry_stop: (a) => ({ print: { sequence_id: seq(), command: 'ams_filament_drying', ams_id: +a.ams || 0, temp: 0, cooling_temp: 0, duration: 0, humidity: 0, mode: 0, rotate_tray: false,
     filament: '', close_power_conflict: false } }),
 });
+
+
+// ---------------------------------------------------------------- AI: failure detection + parameter advice (OpenRouter)
+const ai = new Ai(path.join(DATA_DIR, 'ai.json'), (t) => log(t));
+const aiState = { busy: false, nextAt: 0, task: '', last: null, history: [], suggestions: [], lastError: '', lastNotify: {} };
+const AI_CONF = { low: 0, medium: 1, high: 2 };
+
+function publicAi() {
+  return {
+    enabled: ai.cfg.enabled, ready: ai.ready(), model: ai.cfg.model, autoPause: ai.cfg.autoPause, intervalMin: ai.cfg.intervalMin,
+    spentUsd: ai.cfg.spentUsd, busy: aiState.busy, nextAt: aiState.nextAt, lastError: aiState.lastError,
+    last: aiState.last, history: aiState.history.slice(-12), suggestions: aiState.suggestions.filter((x) => x.status === 'pending'),
+  };
+}
+const broadcastAi = () => broadcast({ t: 'ai', ai: publicAi() });
+
+/** materials of the running print: the AMS tray in use first, then the plate's filaments */
+function printMaterials(p) {
+  const out = [];
+  const trays = [];
+  (p.ams || []).forEach((a, ai_) => (a.tr || []).forEach((t, ti) => trays.push({ ...t, idx: ai_ * 4 + ti })));
+  const cur = trays.find((t) => t.idx === p.trayNow && t.p);
+  if (cur && cur.t) out.push(cur.t);
+  const plan = p.task ? planFor(p.task, notifier.plateOf(p)) : null;
+  for (const f of (plan && plan.filaments) || []) if (f.type && !out.includes(f.type)) out.push(f.type);
+  return out;
+}
+
+function printerContext(p) {
+  const f = p.fan || [];
+  return {
+    task: p.task, state: p.state, progress_pct: p.pct, layer: `${p.layer}/${p.layers}`, remaining_min: p.remain,
+    nozzle_c: `${Math.round(p.noz)} (target ${Math.round(p.nozT)})`, bed_c: `${Math.round(p.bed)} (target ${Math.round(p.bedT)})`,
+    chamber_c: Math.round(p.cham), fans_pct: { part: f[0] ?? null, aux: f[1] ?? null, chamber: f[2] ?? null },
+    speed_level: p.spd, materials: printMaterials(p), hms_warnings: (p.problems || []).map((x) => `${x.module}: ${x.en || x.vi}`).slice(0, 3),
+  };
+}
+
+/** Check an AI parameter change against the current state; returns the printer command or an error text. */
+function aiCommand(a, p) {
+  const v = Math.round(+a.value);
+  if (!Number.isFinite(v)) return { err: 'giá trị không hợp lệ' };
+  switch (a.cmd) {
+    case 'speed': return v >= 1 && v <= 4 ? { action: 'speed', args: { level: v } } : { err: 'mức tốc độ 1..4' };
+    case 'nozzle_temp': {
+      if (v < 170 || v > 300) return { err: 'ngoài 170..300°C' };
+      if (p && p.nozT > 0 && Math.abs(v - p.nozT) > 15) return { err: `đổi quá ±15°C so với ${Math.round(p.nozT)}°C` };
+      return { action: 'temp', args: { target: 'nozzle', value: v } };
+    }
+    case 'bed_temp': {
+      if (v < 0 || v > 110) return { err: 'ngoài 0..110°C' };
+      if (p && p.bedT > 0 && Math.abs(v - p.bedT) > 15) return { err: `đổi quá ±15°C so với ${Math.round(p.bedT)}°C` };
+      return { action: 'temp', args: { target: 'bed', value: v } };
+    }
+    case 'part_fan': case 'aux_fan': case 'chamber_fan':
+      return v >= 0 && v <= 100 ? { action: 'fan', args: { fan: { part_fan: 1, aux_fan: 2, chamber_fan: 3 }[a.cmd], pct: v } } : { err: 'quạt 0..100%' };
+    default: return { err: 'lệnh không hỗ trợ' };
+  }
+}
+
+/** Apply a list of AI actions now (only while a print is running or paused). */
+async function aiApply(actions, source) {
+  const p = state.status;
+  if (!p || !['RUNNING', 'PAUSE'].includes(p.state)) throw new Error('Chỉ áp dụng được khi máy đang in');
+  const applied = [], failed = [];
+  for (const a of actions) {
+    const c = aiCommand(a, p);
+    if (c.err) { failed.push(`${actionText(a)} (${c.err})`); continue; }
+    try { await sendMqtt(COMMANDS[c.action](c.args)); applied.push(actionText(a)); } catch (e) { failed.push(`${actionText(a)} (${e.message})`); }
+  }
+  if (applied.length) log(`AI (${source}): đã áp dụng ${applied.join(', ')}`);
+  if (failed.length) log(`AI (${source}): không áp dụng ${failed.join(', ')}`, 'warn');
+  return { applied, failed };
+}
+
+async function aiApplySuggestion(id) {
+  const sg = aiState.suggestions.find((x) => x.id === id);
+  if (!sg || sg.status !== 'pending') throw new Error('Đề xuất không còn hiệu lực');
+  if (normTask(sg.task) !== normTask(state.status?.task)) throw new Error('Đề xuất thuộc bản in khác');
+  const r = await aiApply(sg.actions, 'đề xuất');
+  sg.status = 'applied';
+  broadcastAi();
+  return r;
+}
+
+function aiSnapFrame() { return fs.readFileSync(SNAP_FILE); }
+function aiPreview(p) {
+  const f = p.task ? thumbFor(p.task, notifier.plateOf(p)) : null;
+  try { return f && fs.existsSync(f) ? fs.readFileSync(f) : null; } catch { return null; }
+}
+
+/** One check: fresh camera frame -> AI verdict -> pause / notify / suggestion. `confirm` = second look before pausing. */
+async function aiCheck(manual = false, confirm = false) {
+  const p0 = state.status;
+  if (!p0 || !p0.online) throw new Error('Chưa kết nối máy in');
+  await takeSnapshot(confirm ? 0 : manual ? 20000 : 45000);
+  const p = state.status;
+  const prev = aiState.history.length ? aiState.history[aiState.history.length - 1] : null;
+  const r = await ai.watch({
+    frame: aiSnapFrame(), preview: aiPreview(p), state: printerContext(p),
+    previous: prev && normTask(prev.task) === normTask(p.task) ? { ago: Math.round((now() - prev.at) / 60e3), verdict: prev.verdict, summary: prev.summary } : null,
+  });
+  const rec = { ...r.data, at: now(), task: p.task, layer: p.layer, pct: p.pct, snapAt: state.snapshot?.at || 0, cost: r.cost, model: r.model, confirm, manual };
+  aiState.history.push(rec);
+  if (aiState.history.length > 30) aiState.history.shift();
+  aiState.last = rec;
+  aiState.lastError = '';
+  broadcastAi();
+  const issues = rec.issues.map((i) => ISSUE_VN[i.type]).join(', ');
+  log(`AI: ${rec.verdict} (${rec.confidence})${issues ? ' · ' + issues : ''} · ${rec.summary}`.slice(0, 300), rec.verdict === 'ok' ? 'info' : 'warn');
+  if (manual || !rec.visible || !['RUNNING', 'PAUSE'].includes(p.state)) return rec;
+
+  const conf = AI_CONF[rec.confidence];
+  const head = (icon, t) => `${icon} <b>${t}</b>\n<b>${escHtml(p.task || '')}</b>`;
+  const body = `\n<blockquote>${escHtml(rec.summary)}${issues ? `\n⚠️ ${escHtml(issues)}` : ''}\n🧱 Lớp ${p.layer}/${p.layers} · ${p.pct}%</blockquote>`;
+
+  if (rec.verdict === 'failure' && conf === 2 && !confirm) {
+    // very sure on the first look: look again with a new frame before stopping anything
+    await new Promise((res) => setTimeout(res, 15000));
+    return aiCheck(false, true);
+  }
+  if (rec.verdict === 'failure' && conf >= 1) {
+    const sure = confirm;   // two looks agree
+    if (sure && ai.cfg.autoPause && state.status?.state === 'RUNNING') {
+      try { await sendMqtt(COMMANDS.pause()); log('AI: đã tạm dừng máy in vì phát hiện in hỏng', 'warn'); } catch (e) { log('AI: tạm dừng lỗi: ' + e.message, 'error'); }
+      notifier.send('ai', 'AI đã tạm dừng máy in', head('🤖', 'AI phát hiện in hỏng và đã tạm dừng') + body + '\nKiểm tra camera rồi chọn tiếp tục hoặc dừng hẳn.', 'live', p, true,
+        { kind: 'paused', tgButtons: [{ text: '▶️ Tiếp tục in', callback_data: 'ai_resume' }, { text: '⏹ Dừng hẳn', callback_data: 'ai_stop' }] });
+    } else if (now() - (aiState.lastNotify.failure || 0) > 15 * 60e3) {
+      aiState.lastNotify.failure = now();
+      notifier.send('ai', 'AI nghi ngờ in hỏng', head('🤖', sure ? 'AI phát hiện in hỏng' : 'AI nghi ngờ bản in đang hỏng') + body + '\nXem camera để kiểm tra.', 'live', p, true, { kind: 'failure' });
+    }
+    return rec;
+  }
+  if (rec.verdict === 'warning' && conf >= 1) {
+    let sg = null;
+    const acts = rec.actions.filter((a) => !aiCommand(a, p).err);
+    if (acts.length) {
+      for (const x of aiState.suggestions) if (x.status === 'pending') x.status = 'replaced';
+      sg = { id: uid(), at: now(), task: p.task, summary: rec.summary, issues: rec.issues, actions: acts.map((a) => ({ ...a, text: actionText(a) })), status: 'pending' };
+      aiState.suggestions.push(sg);
+      if (aiState.suggestions.length > 20) aiState.suggestions.shift();
+      broadcastAi();
+    }
+    const key = rec.issues.map((i) => i.type).sort().join(',');
+    if (sg || now() - (aiState.lastNotify['w:' + key] || 0) > 30 * 60e3) {
+      aiState.lastNotify['w:' + key] = now();
+      const list = sg ? `\n💡 <b>Đề xuất:</b>\n${sg.actions.map((a) => `• ${escHtml(a.text)}: ${escHtml(a.reason)}`).join('\n')}` : '';
+      notifier.send('ai', 'AI cảnh báo', head('🤖', 'AI cảnh báo bản in') + body + list, false, p, true,
+        sg ? { kind: 'suggest', suggestion: sg.id, tgButtons: [{ text: '✅ Áp dụng đề xuất', callback_data: 'ai_apply:' + sg.id }] } : { kind: 'warning' });
+    }
+  }
+  return rec;
+}
+
+async function aiTick() {
+  const p = state.status;
+  // the print ended or changed: drop old suggestions
+  if (p && aiState.task && (normTask(p.task) !== normTask(aiState.task) || !['RUNNING', 'PAUSE', 'PREPARE'].includes(p.state))) {
+    let changed = false;
+    for (const x of aiState.suggestions) if (x.status === 'pending') { x.status = 'expired'; changed = true; }
+    if (!['RUNNING', 'PAUSE', 'PREPARE'].includes(p.state)) aiState.task = '';
+    if (changed) broadcastAi();
+  }
+  if (!ai.cfg.enabled || !ai.ready() || aiState.busy) return;
+  if (!state.device.online || !p || !p.online || p.paused || p.state !== 'RUNNING' || (p.layer || 0) < 2) return;
+  if (state.jobs.some((j) => j.type === 'upload' && j.status === 'running')) return;
+  if (normTask(aiState.task) !== normTask(p.task)) { aiState.task = p.task; aiState.nextAt = now() + 30e3; aiState.lastNotify = {}; broadcastAi(); }
+  if (now() < aiState.nextAt) return;
+  aiState.busy = true;
+  broadcastAi();
+  try { await aiCheck(); } catch (e) { aiState.lastError = e.message; log('AI: ' + e.message, 'warn'); }
+  finally { aiState.busy = false; aiState.nextAt = now() + ai.cfg.intervalMin * 60e3; broadcastAi(); }
+}
+setInterval(() => { aiTick().catch(() => {}); }, 20e3);
+
+/** Print advice for a stored file or a file on the printer's USB. */
+const adviceCache = new Map();
+async function aiAdvise(b) {
+  const plate = +b.plate || 1;
+  let job, preview = null, profiles = null, key;
+  if (b.fileId) {
+    const meta = fileMeta(b.fileId);
+    if (!meta) throw new Error('Không tìm thấy file');
+    key = `f:${meta.id}:${plate}`;
+    const pl = (meta.plates || []).find((x) => x.index === plate) || (meta.plates || [])[0];
+    const file = fileOnDisk(meta);
+    const settings = meta.kind === 'model' ? null : readSettings(file);
+    job = { file: meta.name, kind: meta.kind === 'model' ? 'raw model, not sliced yet' : pl && pl.sliced ? 'sliced project' : 'project, not sliced yet',
+      plate, estimated_min: pl && pl.prediction ? Math.round(pl.prediction / 60) : null, weight_g: pl ? pl.weight : null,
+      filaments: (pl && pl.filaments || []).map((f) => ({ type: f.type, color: f.color, grams: f.used_g })), sliced_with: settings };
+    const thumb = path.join(FILES_DIR, `${meta.id}_p${plate}.png`);
+    const t0 = fs.existsSync(thumb) ? thumb : (meta.thumbs || []).length ? path.join(FILES_DIR, `${meta.id}_p${meta.thumbs[0]}.png`) : null;
+    if (t0 && fs.existsSync(t0)) preview = fs.readFileSync(t0);
+    if ((meta.kind === 'model' || !(pl && pl.sliced)) && SLICER_URL) {
+      try {
+        const nz = String(b.nozzle || state.status?.nd || '0.4');
+        const k = 'nz' + nz;
+        if (!slicerProfiles[k]) { const r = await fetch(`${SLICER_URL}/profiles?nozzle=${encodeURIComponent(nz)}`, { signal: AbortSignal.timeout(20000) }); if (r.ok) slicerProfiles[k] = { at: now(), data: await r.json() }; }
+        profiles = slicerProfiles[k]?.data?.processes || null;
+      } catch {}
+    }
+  } else if (b.path) {
+    const m = pmeta.map[b.path];
+    key = `p:${b.path}:${plate}`;
+    const pl = m && m.ok ? (m.plates || []).find((x) => x.index === plate) || (m.plates || [])[0] : null;
+    job = { file: b.path.slice(b.path.lastIndexOf('/') + 1), kind: 'sliced file on the printer USB (settings not read)', plate,
+      estimated_min: pl && pl.prediction ? Math.round(pl.prediction / 60) : null, weight_g: pl ? pl.weight : null,
+      filaments: (pl && pl.filaments || []).map((f) => ({ type: f.type, color: f.color, grams: f.used_g })) };
+    if (m && m.ok && (m.thumbs || []).length) { try { preview = fs.readFileSync(pmeta.thumbFile(m, m.thumbs.includes(plate) ? plate : m.thumbs[0])); } catch {} }
+  } else throw new Error('Thiếu file');
+  if (b.material) job.material_user = String(b.material).slice(0, 40);
+  if (b.note) job.user_note = String(b.note).slice(0, 300);
+  const p = state.status;
+  if (p) job.ams_loaded = (p.ams || []).flatMap((a, i) => (a.tr || []).map((t, j) => (t.p ? `A${i + 1}-${j + 1} ${t.t}` : null))).filter(Boolean);
+  key += ':' + (b.material || '') + ':' + (b.note || '');
+  const hit = adviceCache.get(key);
+  if (hit && !b.force && now() - hit.at < 24 * 3600e3) return hit;
+  const r = await ai.advise({ job, preview, profiles });
+  const out = { at: now(), advice: r.data, cost: r.cost, model: r.model, profiles: !!profiles };
+  adviceCache.set(key, out);
+  log(`AI tư vấn: ${job.file} (${out.advice.risk})`);
+  return out;
+}
 
 async function sendMqtt(payload) {
   const id = uid();
@@ -1034,6 +1286,8 @@ function snapshot() {
     settings,
     snapshot: state.snapshot,
     queue: state.queue,
+    ai: publicAi(),
+    lastEventId: events.length ? events[events.length - 1].id : 0,
     pmeta: Object.fromEntries(Object.entries(pmeta.map).filter(([, m]) => m.ok).map(([k, m]) => [k, publicMeta(m)])),
   };
 }
@@ -1448,6 +1702,35 @@ ${escHtml(name)}: ${escHtml(err.message)}`).catch(() => {});
     await tg.send(`✅ Đã liên kết với P2S Bridge. Bạn sẽ nhận thông báo của máy in tại đây.
 Gõ /status để xem trạng thái.`);
     return send(res, 200, { ...r, cfg: tg.publicCfg() });
+  }
+  // --- AI (OpenRouter)
+  if (p === '/api/ai' && m === 'GET') return send(res, 200, { cfg: ai.publicCfg(), state: publicAi() });
+  if (p === '/api/ai' && m === 'POST') {
+    const cfg = await ai.update(await readJson(req));
+    broadcastAi();
+    return send(res, 200, { cfg, state: publicAi() });
+  }
+  if (p === '/api/ai/models' && m === 'GET') return send(res, 200, { models: await ai.listModels() });
+  if (p === '/api/ai/check' && m === 'POST') {
+    if (aiState.busy) throw new Error('AI đang kiểm tra, chờ chút');
+    aiState.busy = true; broadcastAi();
+    try { return send(res, 200, await aiCheck(true)); } finally { aiState.busy = false; broadcastAi(); }
+  }
+  if (p === '/api/ai/advise' && m === 'POST') return send(res, 200, await aiAdvise(await readJson(req)));
+  if (p === '/api/ai/apply' && m === 'POST') {
+    const b = await readJson(req);
+    if (b.suggestion) return send(res, 200, await aiApplySuggestion(String(b.suggestion)));
+    if (!Array.isArray(b.actions) || !b.actions.length) throw new Error('Thiếu thay đổi cần áp dụng');
+    return send(res, 200, await aiApply(b.actions.slice(0, 6), 'tư vấn'));
+  }
+  if ((mm = p.match(/^\/api\/ai\/suggestions\/([0-9a-f]+)\/dismiss$/)) && m === 'POST') {
+    const sg = aiState.suggestions.find((x) => x.id === mm[1]);
+    if (sg && sg.status === 'pending') { sg.status = 'dismissed'; broadcastAi(); }
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/events' && m === 'GET') {
+    const since = +u.searchParams.get('since') || 0;
+    return send(res, 200, { events: events.filter((e) => e.id > since || (e.photoAt && e.photoAt > since)), last: events.length ? events[events.length - 1].id : 0 });
   }
   if (p === '/api/snapshot' && m === 'POST') return send(res, 200, await takeSnapshot(3000));
   if (p === '/api/snapshot.jpg' && m === 'GET') {

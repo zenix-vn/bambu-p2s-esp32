@@ -42,6 +42,7 @@ async function start() {
   api('/api/telegram').then(renderTg).catch(() => {});
   api('/api/firmware').then(renderFw).catch(() => {});
   api('/api/harvest').then(renderHarvest).catch(() => {});
+  api('/api/ai').then((r) => { S.aiCfg = r.cfg; S.ai = r.state; renderAi(); renderAiCfg(); }).catch(() => {});
 }
 
 function connectWs() {
@@ -72,6 +73,7 @@ function connectWs() {
       case 'queue': S.queue = m.queue; renderQueue(); break;
       case 'history_changed': if (!$('#tab-history').classList.contains('hidden')) loadHistory(); break;
       case 'camera': S.snapshot = m.snapshot; renderCam(); break;
+      case 'ai': S.ai = m.ai; renderAi(); break;
     }
   };
   ws.onclose = () => { wsTimer = setTimeout(connectWs, 3000); };
@@ -252,8 +254,14 @@ async function openSliceDialog(f) {
     <label class="small">Loại nhựa</label><select id="slFil" class="sel" style="width:100%">${opt(pr.filaments, filDef)}</select>
     <div class="opt"><span>Tạo support (dạng cây)</span><input type="checkbox" id="slSup"></div>
     ${/\.3mf$/i.test(f.name) ? '<div class="opt"><span>Giữ cài đặt có sẵn trong file 3mf</span><input type="checkbox" id="slProj"></div>' : ''}
+    ${aiAdviceSlot('Gợi ý chất lượng & support')}
     <p class="muted small">Mô hình được tự xoay và xếp lên bàn. Slice xong, file mới sẽ mở ra để in hoặc thêm vào hàng đợi.</p>
     <div class="row gap"><button class="btn primary" id="slGo" style="flex:1">${ic('layers')} Slice</button></div>`;
+  wireAiAdvice(() => ({ fileId: f.id, plate: 1, nozzle: nz, material: $('#slFil').value }), (adv) => {
+    // pick the recommended process profile and supports in the form
+    if (adv.slice.process && pr.processes.includes(adv.slice.process)) $('#slProc').value = adv.slice.process;
+    $('#slSup').checked = !!adv.slice.support;
+  });
   $('#slGo').onclick = act(async () => {
     await api(`/api/files/${f.id}/slice`, { method: 'POST', body: { nozzle: nz, process: $('#slProc').value, filament: $('#slFil').value,
       support: $('#slSup').checked, project: !!($('#slProj') && $('#slProj').checked) } });
@@ -300,6 +308,7 @@ function openPrintDialog({ serverFile, sdPath }) {
       <div class="opt"><span>${ic('sweep')} Tự gạt vật khi in xong</span><input type="checkbox" id="oHv" ${hvReady() ? '' : 'disabled'}></div>
       <p class="small muted" style="margin:2px 0 0">${hvReady() ? 'Chờ bàn nguội rồi đẩy vật sang khe trái.' + (serverFile ? '' : ' File trong USB sẽ được tải về, chèn quy trình gạt và chép lại thành bản sao _harvest.')
         : 'Chưa dùng được: xác nhận checklist và chạy thử trong Nhật ký → Gạt vật.'}</p>
+      ${aiAdviceSlot()}
       <div class="row gap" style="margin-top:14px">
         ${serverFile ? `<button class="btn" id="dCopy">Chỉ chép vào máy in</button><button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">Chép & in ngay</button>`
           : `<button class="btn" id="dQueue">${ic('plus')} Hàng đợi</button><button class="btn primary" id="dPrint">In ngay</button>`}
@@ -320,6 +329,7 @@ function openPrintDialog({ serverFile, sdPath }) {
         flowCali: $('#oFlow').checked, vibrationCali: $('#oVib').checked, harvest: !!($('#oHv') && $('#oHv').checked) };
     };
     const plateNo = () => ($('#plateNum') ? +$('#plateNum').value || 1 : plate);
+    wireAiAdvice(() => (serverFile ? { fileId: serverFile.id, plate: plateNo() } : { path: sdPath, plate: plateNo() }));
     if ($('#dQueue')) $('#dQueue').onclick = act(async () => {
       const body = serverFile ? { fileId: serverFile.id } : { source: 'printer', path: sdPath };
       S.queue = await api('/api/queue', { method: 'POST', body: { ...body, plate: plateNo(), options: options() } });
@@ -642,7 +652,7 @@ $('#fwInstall').onclick = act(async () => {
 
 // ------------------------------------------------------------ telegram
 const TG_EVENTS = { start: 'Bắt đầu in', finish: 'In xong', failed: 'In lỗi / bị dừng', pause: 'Tạm dừng (hết nhựa, lỗi…)', resume: 'Tiếp tục in',
-  hms: 'Cảnh báo HMS', offline: 'Mất kết nối ESP32 / máy in', upload: 'Chép file vào máy in' };
+  hms: 'Cảnh báo HMS', offline: 'Mất kết nối ESP32 / máy in', upload: 'Chép file vào máy in', ai: 'AI phát hiện in hỏng / đề xuất' };
 function renderTg(c) {
   if (!c) return;
   S.tg = c;
@@ -669,6 +679,120 @@ $('#tgDetect').onclick = act(async () => {
   toast(`Đã liên kết với ${r.name || 'chat ' + r.chatId}`, 4000);
 });
 $('#tgTest').onclick = act(async () => { await api('/api/telegram/test', { method: 'POST' }); toast('Đã gửi thông báo thử'); });
+
+// ------------------------------------------------------------ AI (OpenRouter)
+const AI_VERDICT = { ok: 'Ổn', warning: 'Cảnh báo', failure: 'In hỏng' };
+const AI_CONF = { low: 'thấp', medium: 'vừa', high: 'cao' };
+const AI_ISSUE = { spaghetti: 'Rối sợi', detached: 'Vật bong khỏi bàn', layer_shift: 'Lệch lớp', blob: 'Cục nhựa bám đầu phun', warping: 'Cong vênh',
+  stringing: 'Kéo sợi', under_extrusion: 'Thiếu nhựa', over_extrusion: 'Thừa nhựa', nozzle_clog: 'Tắc đầu phun', poor_adhesion: 'Bám bàn kém',
+  support_failure: 'Support hỏng', curling: 'Mép cong lên', other: 'Khác' };
+const AI_CMD = { speed: 'Tốc độ', nozzle_temp: 'Nhiệt đầu phun', bed_temp: 'Nhiệt bàn', part_fan: 'Quạt làm mát', aux_fan: 'Quạt phụ', chamber_fan: 'Quạt buồng' };
+const AI_SPEED = ['', 'Im lặng', 'Tiêu chuẩn', 'Thể thao', 'Tốc độ cao'];
+const aiAct = (a) => `${AI_CMD[a.cmd] || a.cmd}: ${a.cmd === 'speed' ? AI_SPEED[a.value] || a.value : a.value + (a.cmd.endsWith('_temp') ? '°C' : '%')}`;
+const hhmm = (t) => new Date(t).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+const aiReady = () => !!(S.aiCfg && S.aiCfg.hasKey && S.aiCfg.model);
+
+function renderAi() {
+  const a = S.ai;
+  if (!a) return;
+  const printing = S.status && ['RUNNING', 'PAUSE'].includes(S.status.state);
+  $('#aiState').textContent = !a.ready ? 'chưa cấu hình' : a.busy ? 'đang kiểm tra…' : a.enabled ? (printing && a.nextAt ? `lần tới ${hhmm(a.nextAt)}` : 'bật') : 'tắt';
+  if (!a.ready) { $('#aiBody').innerHTML = '<span class="muted">Nhập key OpenRouter và chọn model trong tab Nhật ký → AI.</span>'; return; }
+  const l = a.last;
+  let h = '';
+  if (l) {
+    h += `<div class="row gap" style="margin-top:0"><span class="aiv ${l.verdict}">${AI_VERDICT[l.verdict]}</span><span class="muted">độ chắc ${AI_CONF[l.confidence]} · ${hhmm(l.at)}${l.layer ? ` · lớp ${l.layer}` : ''}${l.visible ? '' : ' · ảnh không rõ'}</span></div>
+      <div style="margin-top:6px">${esc(l.summary)}</div>
+      ${l.issues.length ? `<div class="muted" style="margin-top:4px">${l.issues.map((i) => `⚠ ${esc(AI_ISSUE[i.type] || i.type)}: ${esc(i.detail)}`).join('<br>')}</div>` : ''}`;
+  } else h += `<span class="muted">${a.enabled ? 'AI sẽ tự xem camera mỗi ' + a.intervalMin + ' phút khi máy đang in (từ lớp thứ 2).' : 'Giám sát tự động đang tắt (bật trong tab Nhật ký → AI).'}</span>`;
+  if (a.lastError) h += `<div class="warn">${esc(a.lastError)}</div>`;
+  for (const sg of a.suggestions || []) {
+    h += `<div class="aisg"><b>💡 Đề xuất</b> <span class="muted">${hhmm(sg.at)}</span><ul>${sg.actions.map((x) => `<li><b>${esc(x.text)}</b>: ${esc(x.reason)}</li>`).join('')}</ul>
+      <div class="row gap" style="margin-top:0"><button class="btn small primary" data-aiapply="${sg.id}">Áp dụng</button><button class="btn small" data-aidismiss="${sg.id}">Bỏ qua</button></div></div>`;
+  }
+  h += `<div class="row gap"><button class="btn small" id="aiCheckNow" ${a.busy ? 'disabled' : ''}>📷 Kiểm tra ngay</button>${a.spentUsd ? `<span class="muted">Đã dùng ~$${a.spentUsd.toFixed(3)}</span>` : ''}</div>`;
+  $('#aiBody').innerHTML = h;
+  $('#aiCheckNow').onclick = act(async () => { toast('AI đang xem camera…', 6000); const r = await api('/api/ai/check', { method: 'POST' }); toast(`AI: ${AI_VERDICT[r.verdict]} · ${r.summary}`, 6000); });
+  $('#aiBody').querySelectorAll('[data-aiapply]').forEach((b) => (b.onclick = act(async () => {
+    const r = await api('/api/ai/apply', { method: 'POST', body: { suggestion: b.dataset.aiapply } });
+    toast(r.applied.length ? 'Đã áp dụng: ' + r.applied.join(', ') : 'Không áp dụng được: ' + r.failed.join(', '), 5000);
+  })));
+  $('#aiBody').querySelectorAll('[data-aidismiss]').forEach((b) => (b.onclick = act(async () => { await api(`/api/ai/suggestions/${b.dataset.aidismiss}/dismiss`, { method: 'POST' }); })));
+}
+
+function renderAiCfg() {
+  const c = S.aiCfg;
+  if (!c) return;
+  $('#aiCfgState').textContent = c.hasKey ? (c.model ? (c.enabled ? 'đang giám sát' : 'sẵn sàng') : 'chưa chọn model') : 'chưa có key';
+  $('#aiCfgState').style.color = c.hasKey && c.model ? '#22c55e' : '';
+  $('#aiKey').placeholder = c.hasKey ? `Key hiện tại ${c.keyHint} (nhập để đổi)` : 'OpenRouter API key, vd sk-or-v1-...';
+  if (!S.aiModels) $('#aiModel').innerHTML = c.model ? `<option value="${esc(c.model)}">${esc(c.model)}</option>` : '<option value="">— bấm "Tải danh sách" —</option>';
+  else renderAiModels();
+  $('#aiCfgOpts').innerHTML = `
+    <div class="opt"><span><b>Tự giám sát khi đang in</b></span><input type="checkbox" data-ai="enabled" ${c.enabled ? 'checked' : ''}></div>
+    <div class="opt"><span>Tự tạm dừng khi AI chắc chắn in hỏng<br><span class="small muted">AI xem 2 ảnh liên tiếp, cả hai đều thấy hỏng mới dừng</span></span><input type="checkbox" data-ai="autoPause" ${c.autoPause ? 'checked' : ''}></div>
+    <div class="opt"><span>Kiểm tra mỗi (phút)</span><input id="aiInt" type="number" min="2" max="30" value="${c.intervalMin}" style="width:80px;margin:0"></div>
+    <div class="opt"><span>Mức suy nghĩ của model</span><select id="aiEffort" class="sel">${['none', 'low', 'medium', 'high'].map((e) => `<option value="${e}" ${c.effort === e ? 'selected' : ''}>${{ none: 'tắt', low: 'thấp (rẻ, nhanh)', medium: 'vừa', high: 'cao' }[e]}</option>`).join('')}</select></div>
+    <div class="opt"><span>Chi phí đã dùng</span><span>~$${(c.spentUsd || 0).toFixed(3)} · ${c.calls || 0} lần <button class="btn small" id="aiReset">Đặt lại</button></span></div>`;
+  const save = (body) => act(async () => { const r = await api('/api/ai', { method: 'POST', body }); S.aiCfg = r.cfg; S.ai = r.state; renderAiCfg(); renderAi(); })();
+  $('#aiCfgOpts').querySelectorAll('[data-ai]').forEach((el) => (el.onchange = () => save({ [el.dataset.ai]: el.checked })));
+  $('#aiInt').onchange = () => save({ intervalMin: +$('#aiInt').value });
+  $('#aiEffort').onchange = () => save({ effort: $('#aiEffort').value });
+  $('#aiReset').onclick = () => save({ resetSpent: true });
+}
+function renderAiModels() {
+  const q = $('#aiModelFilter').value.trim().toLowerCase();
+  const cur = S.aiCfg && S.aiCfg.model;
+  const list = S.aiModels.filter((m) => !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q) || m.id === cur);
+  const price = (n) => (n >= 1 ? n.toFixed(2) : n.toPrecision(2));
+  $('#aiModel').innerHTML = '<option value="">— chọn model —</option>' + list.map((m) =>
+    `<option value="${esc(m.id)}" ${m.id === cur ? 'selected' : ''}>${esc(m.id)} · $${price(m.inPrice)} · $${price(m.outPrice)}${m.structured ? '' : ' · (không có JSON chuẩn)'}</option>`).join('');
+}
+$('#aiKeySave').onclick = act(async () => {
+  const key = $('#aiKey').value.trim();
+  if (!key) return toast('Hãy dán key OpenRouter');
+  const r = await api('/api/ai', { method: 'POST', body: { key } });
+  S.aiCfg = r.cfg; S.ai = r.state; $('#aiKey').value = ''; renderAiCfg(); renderAi(); toast('Đã lưu key. Giờ chọn model.');
+});
+$('#aiModelLoad').onclick = act(async () => { S.aiModels = (await api('/api/ai/models')).models; renderAiModels(); toast(`${S.aiModels.length} model đọc được ảnh`); });
+$('#aiModelFilter').oninput = () => { if (S.aiModels) renderAiModels(); };
+$('#aiModel').onchange = act(async () => {
+  const r = await api('/api/ai', { method: 'POST', body: { model: $('#aiModel').value } });
+  S.aiCfg = r.cfg; S.ai = r.state; renderAiCfg(); renderAi(); toast('Đã chọn model ' + (r.cfg.model || ''));
+});
+
+// advice block inside the print / slice dialogs
+function aiAdviceSlot(label = 'AI tư vấn thông số') {
+  if (!aiReady()) return '';
+  return `<div class="row gap"><button class="btn small" id="aiAdv">🤖 ${label}</button></div><div id="aiAdvOut"></div>`;
+}
+function wireAiAdvice(target, onAdvice) {
+  const b = $('#aiAdv');
+  if (!b) return;
+  const run = async (force) => {
+    b.disabled = true; b.textContent = '🤖 AI đang xem file…';
+    try {
+      const r = await api('/api/ai/advise', { method: 'POST', body: { ...target(), force } });
+      const a = r.advice;
+      const RISK = { low: ['Rủi ro thấp', 'ok'], medium: ['Rủi ro vừa', 'warning'], high: ['Rủi ro cao', 'failure'] }[a.risk];
+      const printing = S.status && ['RUNNING', 'PAUSE'].includes(S.status.state);
+      $('#aiAdvOut').innerHTML = `<div class="aiadv"><span class="aiv ${RISK[1]}">${RISK[0]}</span> ${esc(a.summary)}
+        ${a.settings.length ? `<table>${a.settings.map((x) => `<tr><td><b>${esc(x.name)}</b><br><span class="muted">${esc(x.reason)}</span></td><td>${esc(x.current || '—')}</td><td>→ ${esc(x.recommended)}</td></tr>`).join('')}</table>` : ''}
+        ${a.slice.reason ? `<p>🧩 ${a.slice.process ? `<b>${esc(a.slice.process)}</b> · ` : ''}${a.slice.support ? 'cần support' : 'không cần support'}: ${esc(a.slice.reason)}</p>` : ''}
+        ${a.warnings.length ? `<p>${a.warnings.map((w) => '⚠ ' + esc(w)).join('<br>')}</p>` : ''}
+        ${a.runtime.length ? `<p><b>Chỉnh khi đang in:</b><br>${a.runtime.map((x) => `• ${esc(aiAct(x))}: ${esc(x.reason)}`).join('<br>')}</p>
+          ${printing ? '<button class="btn small" id="aiAdvApply">Áp dụng ngay cho bản in đang chạy</button>' : '<span class="muted">Áp dụng được khi máy đang in file này.</span>'}` : ''}
+        <p class="muted" style="margin:6px 0 0">${esc(r.model)} · ~$${(r.cost || 0).toFixed(4)} · <a href="#" id="aiAdvAgain">hỏi lại</a></p></div>`;
+      if ($('#aiAdvApply')) $('#aiAdvApply').onclick = act(async () => {
+        const x = await api('/api/ai/apply', { method: 'POST', body: { actions: a.runtime } });
+        toast(x.applied.length ? 'Đã áp dụng: ' + x.applied.join(', ') : 'Không áp dụng được: ' + x.failed.join(', '), 5000);
+      });
+      $('#aiAdvAgain').onclick = (e) => { e.preventDefault(); run(true); };
+      if (onAdvice) onAdvice(a);
+    } catch (e) { toast(e.message, 5000); } finally { b.disabled = false; b.textContent = '🤖 Hỏi lại AI'; }
+  };
+  b.onclick = () => run(false);
+}
 
 function renderAll() { renderStatus(); renderJobs(); renderServerFiles(); renderSd(); renderDevice(); renderLog(); renderCam(); renderFw(); renderQueue(); renderSettings(); }
 setInterval(() => { if (S.status) renderStatus(); }, 30000);

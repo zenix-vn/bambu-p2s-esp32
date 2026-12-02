@@ -5,7 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
@@ -24,10 +26,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import vn.zenix.p2sbridge.service.Monitor
+import vn.zenix.p2sbridge.service.Notifs
 import vn.zenix.p2sbridge.ui.AppViewModel
 import vn.zenix.p2sbridge.ui.components.LocalImages
 import vn.zenix.p2sbridge.ui.components.P2SIcons
@@ -87,6 +92,16 @@ private fun App(vm: AppViewModel) {
     LaunchedEffect(Unit) { vm.messages.collect { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(it) } }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { vm.startLive() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.stopLive() }
+    // background monitor (ongoing progress + push notifications) runs while logged in
+    val ctx = LocalContext.current
+    val askPost = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { Monitor.start(ctx) }
+    LaunchedEffect(ui.loggedIn) {
+        if (ui.loggedIn) {
+            if (Monitor.enabled(ctx) && !Notifs.hasPostPermission(ctx) && android.os.Build.VERSION.SDK_INT >= 33)
+                askPost.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            Monitor.start(ctx)
+        } else Monitor.stop(ctx)
+    }
 
     if (!ui.loggedIn) {
         Box { LoginScreen(vm); SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) }

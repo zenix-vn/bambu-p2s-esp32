@@ -86,6 +86,8 @@ fun StatusScreen(vm: AppViewModel, ui: UiState) {
 
         item { CameraCard(vm, ui) }
 
+        if (ui.ai?.ready == true) item { AiCard(vm, ui) }
+
         item {
             // tap a tile to change it, like the temperature boxes in Bambu Studio
             val tap = Modifier.clip(RoundedCornerShape(20.dp))

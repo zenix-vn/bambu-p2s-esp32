@@ -125,4 +125,28 @@ function parse3mf(path) {
   }
 }
 
-module.exports = { parse3mf };
+// Print settings the file was sliced with (Metadata/project_settings.config), only the keys that matter
+// for advice: temperatures, speeds, cooling, walls/infill, supports, adhesion. Arrays (per filament) are kept.
+const SETTING_KEYS = [
+  'layer_height', 'initial_layer_print_height', 'wall_loops', 'top_shell_layers', 'bottom_shell_layers', 'sparse_infill_density',
+  'sparse_infill_pattern', 'enable_support', 'support_type', 'brim_type', 'brim_width', 'curr_bed_type', 'nozzle_diameter',
+  'nozzle_temperature', 'nozzle_temperature_initial_layer', 'hot_plate_temp', 'hot_plate_temp_initial_layer', 'textured_plate_temp',
+  'cool_plate_temp', 'eng_plate_temp', 'fan_min_speed', 'fan_max_speed', 'close_fan_the_first_x_layers', 'overhang_fan_speed',
+  'outer_wall_speed', 'inner_wall_speed', 'sparse_infill_speed', 'initial_layer_speed', 'travel_speed', 'default_acceleration',
+  'filament_type', 'filament_vendor', 'filament_settings_id', 'print_settings_id', 'filament_max_volumetric_speed',
+  'enable_prime_tower', 'seam_position', 'ironing_type', 'chamber_temperatures', 'activate_air_filtration',
+];
+function readSettings(path) {
+  const fd = fs.openSync(path, 'r');
+  try {
+    const entries = readEntries(fd, fs.fstatSync(fd).size);
+    const e = entries.find((x) => x.name === 'Metadata/project_settings.config');
+    if (!e) return null;
+    const all = JSON.parse(readEntry(fd, e).toString('utf8'));
+    const out = {};
+    for (const k of SETTING_KEYS) if (all[k] !== undefined) out[k] = all[k];
+    return out;
+  } catch { return null; } finally { fs.closeSync(fd); }
+}
+
+module.exports = { parse3mf, readSettings };

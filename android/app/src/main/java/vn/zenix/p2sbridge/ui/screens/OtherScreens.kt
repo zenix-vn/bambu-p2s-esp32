@@ -20,7 +20,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.Context
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import vn.zenix.p2sbridge.BuildConfigCompat
+import vn.zenix.p2sbridge.service.Monitor
+import vn.zenix.p2sbridge.service.Notifs
 import vn.zenix.p2sbridge.data.HistoryItem
 import vn.zenix.p2sbridge.data.PrinterFile
 import vn.zenix.p2sbridge.data.Stat
@@ -152,6 +160,7 @@ fun SettingsScreen(vm: AppViewModel, ui: UiState) {
             }
         }
         item { HarvestSettingsCard(vm, ui) }
+        item { NotifySection() }
         item {
             SectionCard(title = "Trên web") {
                 Text("Các cài đặt ít dùng (Telegram, cập nhật firmware, chia sẻ) nằm trên trang web.", style = MaterialTheme.typography.bodySmall)
@@ -202,4 +211,56 @@ private fun LinkRow(icon: ImageVector, label: String, onClick: () -> Unit) {
         Text(label, Modifier.weight(1f))
         Icon(Icons.Rounded.ChevronRight, null, tint = P2SColors.Muted)
     }
+}
+
+// ------------------------------------------------------------------ phone notifications
+@Composable
+private fun NotifySection() {
+    val ctx = LocalContext.current
+    var on by remember { mutableStateOf(Monitor.enabled(ctx)) }
+    // re-read when coming back from the system settings pages
+    var tick by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { tick++ }
+    val allowed = remember(tick) { Notifs.canPost(ctx) }
+    val unrestricted = remember(tick) { ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName) }
+
+    SectionCard(title = "Thông báo trên điện thoại") {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { on = !on; Monitor.setEnabled(ctx, on) }.padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.NotificationsActive, null, tint = P2SColors.Accent, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Theo dõi nền", style = MaterialTheme.typography.bodyMedium)
+                Text("Tiến độ in cố định trên thanh thông báo, báo khi in xong, lỗi, tạm dừng, cảnh báo HMS, mất kết nối",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(on, { on = it; Monitor.setEnabled(ctx, it) })
+        }
+        if (on && !allowed) WarnRow("Thông báo đang bị tắt cho app", "Bật") { openNotifySettings(ctx) }
+        if (on && !unrestricted) WarnRow("Hệ thống có thể dừng app khi chạy nền để tiết kiệm pin", "Cho phép") {
+            runCatching {
+                ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName)))
+            }.onFailure { ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        }
+        if (on) {
+            Spacer(Modifier.height(4.dp))
+            LinkRow(Icons.Rounded.Tune, "Chọn loại thông báo, âm thanh") { openNotifySettings(ctx) }
+            Text("Trên Honor / Huawei / Xiaomi: vào Cài đặt › Pin › Khởi chạy ứng dụng, đặt P2S Bridge thành \"Quản lý thủ công\" và bật cả 3 mục để app không bị đóng.",
+                style = MaterialTheme.typography.bodySmall, color = P2SColors.Muted)
+        }
+    }
+}
+
+@Composable
+private fun WarnRow(text: String, button: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Rounded.WarningAmber, null, tint = P2SColors.Yellow, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = P2SColors.Yellow)
+        TextButton(onClick) { Text(button) }
+    }
+}
+
+private fun openNotifySettings(ctx: Context) {
+    ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
 }

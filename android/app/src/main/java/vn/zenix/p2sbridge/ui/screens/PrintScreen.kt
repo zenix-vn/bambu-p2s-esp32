@@ -414,6 +414,10 @@ private fun SliceSheet(vm: AppViewModel, ui: UiState, file: ServerFile, onClose:
                         hv -> "Slice xong sẽ tạo thêm bản _harvest có sẵn quy trình gạt, in được cả khi chép vào USB."
                         else -> "Tắt: dọn bàn bằng tay sau khi in."
                     }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 32.dp))
+                    AiAdviceBlock(vm, ui, file.id, null, 1, filament.ifEmpty { null }, "Gợi ý chất lượng & support") { a ->
+                        if (profiles?.processes?.contains(a.sliceProcess) == true) process = a.sliceProcess
+                        support = a.sliceSupport
+                    }
                     Spacer(Modifier.height(18.dp))
                     Button({ vm.slice(file, nozzle, process, filament, support, project, hv && ui.harvestReady && hvMaterial); onClose() },
                         Modifier.fillMaxWidth().heightIn(min = 54.dp), shape = RoundedCornerShape(14.dp), enabled = process.isNotEmpty() && filament.isNotEmpty()) {
@@ -558,6 +562,7 @@ fun PrintSheet(vm: AppViewModel, ui: UiState, file: ServerFile?, sdPath: String?
                 Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
                 Text("Tạo file 3mf có sẵn gạt vật (để chép vào USB / tải về)")
             }
+            AiAdviceBlock(vm, ui, file?.id, if (file == null) sdPath else null, plateNo())
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (file != null) OutlinedButton({ vm.sendFile(file, false, plateNo(), options()); onClose() }, Modifier.weight(1f).heightIn(min = 50.dp), shape = RoundedCornerShape(14.dp)) {

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">P2S Bridge</string>
+    <string name="widget_desc">Tiến độ in, thời gian còn lại, nhiệt độ và nút tạm dừng</string>
 </resources>

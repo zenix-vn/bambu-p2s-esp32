@@ -58,6 +58,11 @@
           <label class="small muted row" style="gap:6px"><input type="checkbox" id="camAuto" style="width:auto;margin:0"> Tự chụp mỗi 30 giây</label></div>
       </div>
 
+      <div class="card" id="aiCard">
+        <div class="row between"><b class="hd">🤖 AI giám sát</b><span id="aiState" class="small muted"></span></div>
+        <div id="aiBody" class="small"></div>
+      </div>
+
       <div class="grid3">
         <div class="card stat"><span class="muted">Đầu phun</span><b id="tNoz">—</b></div>
         <div class="card stat"><span class="muted">Bàn nhiệt</span><b id="tBed">—</b></div>
@@ -206,6 +211,17 @@
         <label class="drop" style="padding:14px"><input type="file" id="fwFile" accept=".bin"><span>Tải lên firmware .bin</span></label>
         <button class="btn primary" id="fwInstall" style="margin-top:10px" disabled><svg class="ic"><use href="/icons.svg#firmware"/></svg> Cập nhật ESP32</button>
         <div id="fwProg" class="prog hidden"><div></div><span></span></div>
+      </div>
+      <div class="card" id="aiCfgCard">
+        <div class="row between"><b>🤖 AI (OpenRouter)</b><span id="aiCfgState" class="small muted"></span></div>
+        <p class="small muted">AI xem ảnh camera khi đang in để phát hiện in hỏng (rối sợi, bong vật, lệch lớp…), đề xuất chỉnh tốc độ / nhiệt độ / quạt, và tư vấn thông số trước khi in.
+          Tạo key tại <b>openrouter.ai/keys</b>. Ảnh camera và thông tin file sẽ được gửi tới OpenRouter và nhà cung cấp model bạn chọn.</p>
+        <input id="aiKey" placeholder="OpenRouter API key, vd sk-or-v1-...">
+        <div class="row gap"><button class="btn" id="aiKeySave">Lưu key</button></div>
+        <label class="small" style="margin-top:10px;display:block">Model (chỉ các model đọc được ảnh, giá USD / 1 triệu token vào · ra)</label>
+        <div class="row gap" style="margin-top:4px"><input id="aiModelFilter" placeholder="Lọc, vd claude, gemini, gpt" style="flex:1;margin:0"><button class="btn small" id="aiModelLoad">Tải danh sách</button></div>
+        <select id="aiModel" class="sel" style="width:100%;margin-top:6px"></select>
+        <div id="aiCfgOpts" style="margin-top:8px"></div>
       </div>
       <div class="card" id="tgCard">
         <div class="row between"><b>Thông báo Telegram</b><span id="tgState" class="small muted"></span></div>
